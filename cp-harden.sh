@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# cp-harden.sh - Companion hardening script for jyu6058-eng/cp-audit
+# cp-harden.sh v2 - High-scoring companion hardening script for jyu6058-eng/cp-audit
 # Target: Ubuntu / Linux Mint / Debian practice images
-# Safe by design: backs up configs before editing and prompts before risky changes.
+# Safe by design: backs up every modified config and prompts before destructive/README-dependent actions.
 
 set -u
 
@@ -10,6 +10,7 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     exit 1
 fi
 
+CURRENT_USER="${SUDO_USER:-$(logname 2>/dev/null || echo "")}"
 BACKUP_DIR="/root/cp-harden-backup-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$BACKUP_DIR"
 
@@ -31,9 +32,20 @@ backup_file() {
     fi
 }
 
+set_kv() {
+    # set_kv <file> <key> <value> [separator]
+    local file="$1" key="$2" val="$3" sep="${4:-=}"
+    if grep -Eq "^#?[[:space:]]*${key}[[:space:]]*${sep}" "$file"; then
+        sed -i -E "s|^#?[[:space:]]*${key}[[:space:]]*${sep}.*|${key}${sep}${val}|" "$file"
+    else
+        echo "${key}${sep}${val}" >> "$file"
+    fi
+}
+
 echo "============================================================"
-echo "  cp-harden.sh  (Companion to cp-audit.sh)"
-echo "  Backups will be saved to: $BACKUP_DIR"
+echo "  cp-harden.sh v2  (Companion to cp-audit.sh)"
+echo "  Current user: ${CURRENT_USER:-root}"
+echo "  Backups saved to: $BACKUP_DIR"
 echo "============================================================"
 echo ""
 echo "IMPORTANT: Finish your Forensics Questions BEFORE hardening"
@@ -56,7 +68,7 @@ fi
 # 1. Check /etc/hosts FIRST (so apt updates aren't blocked)
 # ------------------------------------------------------------
 echo ""
-echo "=== [1/10] Checking /etc/hosts (HOST_OVERRIDE) ==="
+echo "=== [1/12] Checking /etc/hosts (HOST_OVERRIDE) ==="
 cat -n /etc/hosts
 if ask_yn "Do you see suspicious overrides in /etc/hosts and want to edit it in nano?"; then
     backup_file /etc/hosts
@@ -64,19 +76,128 @@ if ask_yn "Do you see suspicious overrides in /etc/hosts and want to edit it in 
 fi
 
 # ------------------------------------------------------------
-# 2. Lock root account (EMPTY_PASSWORD /etc/shadow root)
+# 2. Lock root account & check for extra UID 0 accounts
 # ------------------------------------------------------------
 echo ""
-echo "=== [2/10] Locking root account ==="
+echo "=== [2/12] Locking root account & checking UID 0 ==="
 backup_file /etc/shadow
 passwd -l root
 echo "[+] Root account locked."
+EXTRA_UID0=$(awk -F: '$3 == 0 && $1 != "root" {print $1}' /etc/passwd)
+if [ -n "$EXTRA_UID0" ]; then
+    echo "[!] WARNING: Non-root accounts with UID 0 found: $EXTRA_UID0"
+    echo "    Inspect /etc/passwd manually!"
+fi
 
 # ------------------------------------------------------------
-# 3. Core system file permissions
+# 3. Interactive README User & Admin Sync (High-Value!)
 # ------------------------------------------------------------
 echo ""
-echo "=== [3/10] Tightening core file permissions ==="
+echo "=== [3/12] README User, Admin & Password Sync ==="
+echo "Current human users (UID 1000..59999):"
+awk -F: '$3 >= 1000 && $3 < 60000 {print "  - " $1}' /etc/passwd
+echo "Current sudo/adm members:"
+grep -E '^(sudo|adm):' /etc/group | sed 's/^/  - /'
+
+if ask_yn "Sync users & admins against your README right now?"; then
+    echo ""
+    echo "Enter ALL authorized ADMINISTRATORS from the README (space-separated)."
+    echo "(Make sure to include your current user '${CURRENT_USER:-}' if authorized!)"
+    read -r -p "Authorized ADMINS: " AUTH_ADMINS
+    echo "Enter ALL authorized REGULAR (non-admin) users from the README (space-separated):"
+    read -r -p "Authorized REGULAR users: " AUTH_USERS
+
+    ALL_AUTH=" $AUTH_ADMINS $AUTH_USERS "
+    ADMIN_SET=" $AUTH_ADMINS "
+
+    # 3a. Find unauthorized users
+    UNAUTH_USERS=()
+    while IFS=: read -r u _ uid _; do
+        if [ "$uid" -ge 1000 ] && [ "$uid" -lt 60000 ]; then
+            if [[ "$ALL_AUTH" != *" $u "* ]] && [ "$u" != "$CURRENT_USER" ]; then
+                UNAUTH_USERS+=("$u")
+            fi
+        fi
+    done < /etc/passwd
+
+    if [ "${#UNAUTH_USERS[@]}" -gt 0 ]; then
+        echo "Unauthorized users to DELETE: ${UNAUTH_USERS[*]}"
+        if ask_yn "Delete these unauthorized users and their home folders?"; then
+            for u in "${UNAUTH_USERS[@]}"; do
+                deluser --remove-home "$u" 2>/dev/null || userdel -r "$u" 2>/dev/null || true
+                echo "[+] Deleted user: $u"
+            done
+        fi
+    else
+        echo "[+] No unauthorized human users found."
+    fi
+
+    # 3b. Add missing authorized users
+    for u in $AUTH_ADMINS $AUTH_USERS; do
+        if ! id "$u" >/dev/null 2>&1; then
+            adduser --disabled-password --gecos "" "$u"
+            echo "[+] Created missing user: $u"
+        fi
+    done
+
+    # 3c. Sync sudo and adm groups
+    for u in $AUTH_ADMINS; do
+        usermod -aG sudo "$u" 2>/dev/null || true
+        usermod -aG adm "$u" 2>/dev/null || true
+    done
+    for u in $AUTH_USERS; do
+        if [[ "$ADMIN_SET" != *" $u "* ]] && [ "$u" != "$CURRENT_USER" ]; then
+            gpasswd -d "$u" sudo 2>/dev/null || true
+            gpasswd -d "$u" adm 2>/dev/null || true
+        fi
+    done
+    echo "[+] Synced sudo/adm group memberships."
+
+    # 3d. Set strong passwords on authorized users (fixes weak/blank passwords)
+    if ask_yn "Set a strong password on all authorized users (except '${CURRENT_USER:-none}')?"; then
+        read -r -p "Enter strong password to set (default: CyberPatriot2026!): " NEW_PASS
+        NEW_PASS="${NEW_PASS:-CyberPatriot2026!}"
+        for u in $AUTH_ADMINS $AUTH_USERS; do
+            if [ "$u" != "$CURRENT_USER" ]; then
+                echo "${u}:${NEW_PASS}" | chpasswd
+            fi
+        done
+        echo "[+] Updated passwords for authorized users."
+    fi
+fi
+
+# ------------------------------------------------------------
+# 4. Sudoers Cleanup (NOPASSWD / !authenticate)
+# ------------------------------------------------------------
+echo ""
+echo "=== [4/12] Checking sudoers for NOPASSWD / !authenticate ==="
+SUDO_HITS=$(grep -rnE 'NOPASSWD|!authenticate' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | grep -v '^[[:space:]]*#' || true)
+if [ -n "$SUDO_HITS" ]; then
+    echo "$SUDO_HITS"
+    if ask_yn "Comment out all NOPASSWD / !authenticate lines in sudoers?"; then
+        for sf in /etc/sudoers /etc/sudoers.d/*; do
+            [ -f "$sf" ] || continue
+            if grep -Eq 'NOPASSWD|!authenticate' "$sf"; then
+                backup_file "$sf"
+                sed -i -E '/NOPASSWD|!authenticate/ s/^([^#])/# \1/' "$sf"
+                if ! visudo -cf "$sf" >/dev/null 2>&1; then
+                    echo "[!] Syntax error in $sf — restoring backup!"
+                    cp -a "$BACKUP_DIR/$sf" "$sf"
+                else
+                    echo "[+] Cleaned $sf"
+                fi
+            fi
+        done
+    fi
+else
+    echo "[+] No NOPASSWD / !authenticate entries found."
+fi
+
+# ------------------------------------------------------------
+# 5. Core system file permissions
+# ------------------------------------------------------------
+echo ""
+echo "=== [5/12] Tightening core file permissions ==="
 chmod 644 /etc/passwd /etc/group
 chmod 640 /etc/shadow /etc/gshadow
 chown root:shadow /etc/shadow /etc/gshadow 2>/dev/null || true
@@ -85,10 +206,10 @@ chmod 600 /etc/crontab 2>/dev/null || true
 echo "[+] Core permissions applied."
 
 # ------------------------------------------------------------
-# 4. Persistent Kernel / sysctl hardening (KERNEL findings)
+# 6. Persistent Kernel / sysctl hardening (KERNEL findings)
 # ------------------------------------------------------------
 echo ""
-echo "=== [4/10] Applying persistent kernel (sysctl) hardening ==="
+echo "=== [6/12] Applying persistent kernel (sysctl) hardening ==="
 backup_file /etc/sysctl.conf
 cat <<'EOF' > /etc/sysctl.d/99-cp-hardening.conf
 # Persistent hardening matching cp-audit.sh KERNEL checks
@@ -113,13 +234,13 @@ net.ipv6.conf.all.accept_redirects = 0
 net.ipv6.conf.default.accept_redirects = 0
 EOF
 sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-cp-hardening.conf
-echo "[+] Persistent sysctl settings written to /etc/sysctl.d/99-cp-hardening.conf and applied."
+echo "[+] Persistent sysctl settings applied."
 
 # ------------------------------------------------------------
-# 5. LightDM autologin & guest account (AUTOLOGIN)
+# 7. LightDM autologin & guest account (AUTOLOGIN)
 # ------------------------------------------------------------
 echo ""
-echo "=== [5/10] Hardening LightDM (if installed) ==="
+echo "=== [7/12] Hardening LightDM (if installed) ==="
 if [ -d /etc/lightdm ]; then
     for cfg in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf; do
         [ -f "$cfg" ] || continue
@@ -139,17 +260,16 @@ else
 fi
 
 # ------------------------------------------------------------
-# 6. Firewall (UFW)
+# 8. Firewall (UFW)
 # ------------------------------------------------------------
 echo ""
-echo "=== [6/10] Configuring Firewall (UFW) ==="
+echo "=== [8/12] Configuring Firewall (UFW) ==="
 if ! command -v ufw >/dev/null 2>&1; then
-    echo "UFW not installed. Installing..."
     apt-get update -qq && apt-get install -y ufw
 fi
 ufw default deny incoming
 ufw default allow outgoing
-echo "Enter any ports or services REQUIRED by the README (space-separated, e.g.: ssh 80 443)"
+echo "Enter any ports or services REQUIRED by the README (space-separated, e.g.: ftp ssh 80 443)"
 read -r -p "Allowed ports/services (or press Enter for none): " ALLOW_PORTS
 for port in $ALLOW_PORTS; do
     ufw allow "$port"
@@ -159,10 +279,10 @@ ufw --force enable
 ufw status verbose
 
 # ------------------------------------------------------------
-# 7. Password aging & PAM policy (HISTORY / nullok / pwquality)
+# 9. Password aging, PAM policy, pwquality & faillock
 # ------------------------------------------------------------
 echo ""
-echo "=== [7/10] Hardening password policy (/etc/login.defs & PAM) ==="
+echo "=== [9/12] Hardening password policy (/etc/login.defs, PAM, faillock) ==="
 backup_file /etc/login.defs
 backup_file /etc/pam.d/common-password
 backup_file /etc/pam.d/common-auth
@@ -174,29 +294,41 @@ sed -i -E 's/^#?[[:space:]]*PASS_WARN_AGE.*/PASS_WARN_AGE\t14/' /etc/login.defs
 # Remove nullok so empty passwords cannot authenticate
 sed -i -E 's/[[:space:]]+nullok(_secure)?//g' /etc/pam.d/common-auth /etc/pam.d/common-password
 
-# Ensure password history remember=5 on pam_unix.so
+# Ensure password history remember=5 and minlen=12 on pam_unix.so
 if grep -q 'pam_unix.so' /etc/pam.d/common-password; then
-    if ! grep -E 'pam_unix\.so.*remember=' /etc/pam.d/common-password >/dev/null; then
+    if ! grep -Eq 'pam_unix\.so.*remember=' /etc/pam.d/common-password; then
         sed -i -E '/pam_unix\.so/ s/$/ remember=5/' /etc/pam.d/common-password
+    fi
+    if ! grep -Eq 'pam_unix\.so.*minlen=' /etc/pam.d/common-password; then
+        sed -i -E '/pam_unix\.so/ s/$/ minlen=12/' /etc/pam.d/common-password
     fi
 fi
 
-# Apply password aging to existing human accounts (UID 1000..60000)
+# Configure faillock defaults (Ubuntu 22.04+ / Mint 21+)
+if [ -f /etc/security/faillock.conf ]; then
+    backup_file /etc/security/faillock.conf
+    set_kv /etc/security/faillock.conf "deny" "5" " = "
+    set_kv /etc/security/faillock.conf "unlock_time" "900" " = "
+    set_kv /etc/security/faillock.conf "fail_interval" "900" " = "
+fi
+
+# Apply password aging to all existing human accounts
 while IFS=: read -r user _ uid _; do
     if [ "$uid" -ge 1000 ] && [ "$uid" -lt 60000 ]; then
         chage -M 90 -m 7 -W 14 "$user" 2>/dev/null || true
     fi
 done < /etc/passwd
-echo "[+] Updated /etc/login.defs, PAM (removed nullok, added remember=5), and user password aging."
+echo "[+] Password aging, PAM (remember=5, minlen=12, no nullok), and faillock configured."
 
 # ------------------------------------------------------------
-# 8. Updates, pwquality, and automatic security updates
+# 10. Updates, pwquality, auditd & automatic security updates
 # ------------------------------------------------------------
 echo ""
-echo "=== [8/10] System Updates & Automatic Security Updates ==="
-if ask_yn "Install libpam-pwquality + unattended-upgrades and run apt update/upgrade?"; then
+echo "=== [10/12] System Updates, pwquality & auditd ==="
+if ask_yn "Install libpam-pwquality + auditd + unattended-upgrades and run apt update/upgrade?"; then
     apt-get update
-    apt-get install -y libpam-pwquality unattended-upgrades
+    apt-get install -y libpam-pwquality auditd unattended-upgrades
+
     if [ -f /etc/security/pwquality.conf ]; then
         backup_file /etc/security/pwquality.conf
         cat <<'EOF' > /etc/security/pwquality.conf
@@ -206,34 +338,83 @@ ucredit = -1
 lcredit = -1
 ocredit = -1
 minclass = 3
+maxrepeat = 3
 EOF
     fi
+
+    # Also ensure pam_pwquality.so line has retry=3 minlen=12 if present
+    if grep -q 'pam_pwquality.so' /etc/pam.d/common-password; then
+        if ! grep -Eq 'pam_pwquality\.so.*minlen=' /etc/pam.d/common-password; then
+            sed -i -E '/pam_pwquality\.so/ s/$/ minlen=12 ucredit=-1 lcredit=-1 dcredit=-1 ocredit=-1/' /etc/pam.d/common-password
+        fi
+    fi
+
+    systemctl enable --now auditd 2>/dev/null || true
+
+    cat <<'EOF' > /etc/apt/apt.conf.d/10periodic
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Download-Upgradeable-Packages "1";
+APT::Periodic::AutocleanInterval "7";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
     cat <<'EOF' > /etc/apt/apt.conf.d/20auto-upgrades
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
     apt-get upgrade -y
-    echo "[+] Updates and pwquality configured."
+    echo "[+] Updates, pwquality, and auditd configured."
 fi
 
 # ------------------------------------------------------------
-# 9. SSH Hardening (only if installed)
+# 11. Required Services Hardening (VSFTP & SSH)
 # ------------------------------------------------------------
 echo ""
-echo "=== [9/10] Checking SSH ==="
+echo "=== [11/12] Service Hardening (VSFTP & SSH) ==="
+
+if [ -f /etc/vsftpd.conf ] || dpkg-query -W -f='${Status}\n' vsftpd 2>/dev/null | grep -q "install ok installed"; then
+    if ask_yn "Is VSFTP REQUIRED by the README? (y = harden vsftpd, n = ask to disable/remove)"; then
+        backup_file /etc/vsftpd.conf
+        set_kv /etc/vsftpd.conf "anonymous_enable" "NO" "="
+        set_kv /etc/vsftpd.conf "local_enable" "YES" "="
+        set_kv /etc/vsftpd.conf "chroot_local_user" "YES" "="
+        set_kv /etc/vsftpd.conf "xferlog_enable" "YES" "="
+        set_kv /etc/vsftpd.conf "log_ftp_protocol" "YES" "="
+        if [ -f /etc/ssl/certs/ssl-cert-snakeoil.pem ] && [ -f /etc/ssl/private/ssl-cert-snakeoil.key ]; then
+            if ask_yn "Enable SSL/TLS in vsftpd.conf?"; then
+                set_kv /etc/vsftpd.conf "ssl_enable" "YES" "="
+                set_kv /etc/vsftpd.conf "allow_anon_ssl" "NO" "="
+                set_kv /etc/vsftpd.conf "force_local_data_ssl" "YES" "="
+                set_kv /etc/vsftpd.conf "force_local_logins_ssl" "YES" "="
+            fi
+        fi
+        ufw allow ftp >/dev/null 2>&1 || true
+        systemctl enable --now vsftpd 2>/dev/null || true
+        systemctl restart vsftpd 2>/dev/null || true
+        echo "[+] VSFTP hardened, allowed in UFW, and restarted."
+    else
+        if ask_yn "Stop, disable, and purge vsftpd?"; then
+            systemctl disable --now vsftpd 2>/dev/null || true
+            apt-get purge -y vsftpd
+        fi
+    fi
+fi
+
 if [ -f /etc/ssh/sshd_config ]; then
-    if ask_yn "Is SSH REQUIRED by the README? (y = harden SSH, n = ask to disable/remove)"; then
+    if ask_yn "Is SSH REQUIRED by the README? (y = harden SSH, n = ask to disable)"; then
         backup_file /etc/ssh/sshd_config
+        mkdir -p /etc/ssh/sshd_config.d
         cat <<'EOF' > /etc/ssh/sshd_config.d/99-cp-hardening.conf
 PermitRootLogin no
 PermitEmptyPasswords no
 X11Forwarding no
 MaxAuthTries 4
 LoginGraceTime 60
+UsePAM yes
 EOF
         if sshd -t 2>/dev/null; then
+            ufw allow ssh >/dev/null 2>&1 || true
             systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
-            echo "[+] SSH hardened and restarted."
+            echo "[+] SSH hardened, allowed in UFW, and restarted."
         else
             echo "[!] sshd -t reported a syntax issue. Check /etc/ssh/sshd_config manually."
         fi
@@ -243,22 +424,22 @@ EOF
             echo "[+] SSH service stopped and disabled."
         fi
     fi
-else
-    echo "[-] SSH server not installed, skipping."
 fi
 
 # ------------------------------------------------------------
-# 10. Interactive checks: Prohibited Packages, Media, Users
+# 12. Interactive Cleanup: Packages, Media & Persistence Scan
 # ------------------------------------------------------------
 echo ""
-echo "=== [10/10] Interactive Cleanup (Packages, Media, Users) ==="
+echo "=== [12/12] Interactive Cleanup & Persistence Scan ==="
 
 SUSPECT_PKGS=(
     hydra john nmap zenmap ophcrack wireshark tshark nikto aircrack-ng
-    netcat ncat telnet telnetd rsh-server nis talk
-    aisleriot gnome-mahjongg gnome-mines gnome-sudoku freeciv minetest
-    transmission-gtk deluge qbittorrent
-    squid vsftpd samba nginx apache2 bind9
+    ettercap-common ettercap-graphical medusa dsniff yersinia fcrackzip sqlmap gobuster
+    netcat netcat-openbsd netcat-traditional ncat
+    telnet telnetd rsh-server rsh-client nis talk talkd xinetd tftpd tftpd-hpa finger snmpd
+    aisleriot gnome-mahjongg gnome-mines gnome-sudoku freeciv minetest wesnoth zangband quadrapassel
+    transmission-gtk transmission-common deluge qbittorrent amule
+    squid nginx apache2 samba bind9 proftpd pure-ftpd tightvncserver x11vnc xrdp
 )
 
 FOUND_PKGS=()
@@ -270,7 +451,7 @@ done
 
 if [ "${#FOUND_PKGS[@]}" -gt 0 ]; then
     echo "Found potentially unauthorized packages: ${FOUND_PKGS[*]}"
-    echo "(Check your README before removing any service!)"
+    echo "(Check your README before removing any required service!)"
     for pkg in "${FOUND_PKGS[@]}"; do
         if ask_yn "Purge package '$pkg'?"; then
             apt-get purge -y "$pkg"
@@ -297,13 +478,15 @@ else
 fi
 
 echo ""
-echo "--- Manual Review Summary (Check Against README) ---"
-echo "Human users (UID >= 1000):"
-awk -F: '$3 >= 1000 && $3 < 60000 {print "  - " $1 " (UID " $3 ")"}' /etc/passwd
-echo "Sudo / Admin groups:"
-grep -E '^(sudo|adm):' /etc/group | sed 's/^/  - /'
-echo "NOPASSWD entries in sudoers (if any):"
-grep -rn "NOPASSWD" /etc/sudoers /etc/sudoers.d/ 2>/dev/null || echo "  (none)"
+echo "--- Listening Network Services (ss -tulnp) ---"
+ss -tulnp
+
+echo ""
+echo "--- Cron Jobs to Inspect Manually ---"
+echo "User crontabs:"
+ls -la /var/spool/cron/crontabs 2>/dev/null || true
+echo "/etc/cron.d:"
+ls -la /etc/cron.d 2>/dev/null || true
 
 echo ""
 echo "============================================================"
