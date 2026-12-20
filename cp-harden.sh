@@ -211,6 +211,17 @@ echo "[+] Core permissions applied."
 echo ""
 echo "=== [6/12] Applying persistent kernel (sysctl) hardening ==="
 backup_file /etc/sysctl.conf
+# Clean conflicting overrides in /etc/sysctl.conf and /etc/sysctl.d/*.conf
+for sf in /etc/sysctl.conf /etc/sysctl.d/*.conf; do
+    [ -f "$sf" ] && [ ! -L "$sf" ] || continue
+    backup_file "$sf"
+    sed -i -E 's/^([[:space:]]*kernel\.randomize_va_space[[:space:]]*=[[:space:]]*).*/\12/' "$sf"
+    sed -i -E 's/^([[:space:]]*net\.ipv4\.tcp_syncookies[[:space:]]*=[[:space:]]*).*/\11/' "$sf"
+    sed -i -E 's/^([[:space:]]*net\.ipv4\.conf\.all\.rp_filter[[:space:]]*=[[:space:]]*).*/\11/' "$sf"
+    sed -i -E 's/^([[:space:]]*net\.ipv4\.conf\.default\.rp_filter[[:space:]]*=[[:space:]]*).*/\11/' "$sf"
+    sed -i -E 's/^([[:space:]]*fs\.suid_dumpable[[:space:]]*=[[:space:]]*).*/\10/' "$sf"
+    sed -i -E 's/^([[:space:]]*kernel\.dmesg_restrict[[:space:]]*=[[:space:]]*).*/\11/' "$sf"
+done
 cat <<'EOF' > /etc/sysctl.d/99-cp-hardening.conf
 # Persistent hardening matching cp-audit.sh KERNEL checks
 fs.suid_dumpable = 0
