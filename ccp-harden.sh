@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.0.1"
+SCRIPT_VERSION="1.0.2"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -632,7 +632,7 @@ PYEOF
       elif (( is_hdr == 1 )); then
         section=""
         continue
-      elif [[ "$low" =~ ^(competition[[:space:]]+guidelines|scenario|forensics|reminders|notes|warning|disclaimer|copyright)\b ]]; then
+      elif [[ "$low" =~ ^(competition[[:space:]]+guidelines|scenario|forensics|reminders|notes|warning|disclaimer|copyright)([^a-zA-Z0-9_]|$) ]]; then
         section=""
         continue
       fi
@@ -898,12 +898,18 @@ sec_users() {
     fi
   done
 
-  # 6. Sync sudo & adm group membership
-  local grp members m
-  for grp in sudo adm; do
+  # 6. Sync sudo/admin/wheel and adm group membership (skip system accounts in adm)
+  local grp members m m_uid
+  for grp in sudo adm admin wheel; do
+    getent group "$grp" >/dev/null 2>&1 || continue
     members="$(getent group "$grp" 2>/dev/null | cut -d: -f4 | tr ',' ' ' || true)"
     for m in $members; do
       [[ -z "$m" || "$m" == "root" || "$m" =~ $SCORING_REGEX ]] && continue
+      m_uid="$(id -u "$m" 2>/dev/null || echo 1000)"
+      # Built-in system accounts in adm (e.g., syslog, klog, systemd-journal) are normal
+      if [[ "$grp" == "adm" && "$m_uid" =~ ^[0-9]+$ ]] && (( m_uid < 1000 )); then
+        continue
+      fi
       if ! in_list "$m" "$AUTHORIZED_ADMINS"; then
         finding HIGH "User '$m' is in group '$grp' but NOT in Authorized Admins!"
         if [[ "$m" == "$CURRENT_ADMIN" ]]; then
@@ -962,16 +968,35 @@ sec_users() {
 sec_passwords() {
   banner "2. Password Policy & PAM Backdoor Hunter"
 
-  # 1. Hunt PAM backdoors & nullok across /etc/pam.d/*
-  local hit
+  # 1. Hunt PAM backdoors & nullok across /etc/pam.d/* (filter stock benign entries)
+  local hit file rest content fname
+  local pam_stock_permit='^(common-auth|common-account|common-password|common-session|lightdm-greeter|gdm-launch-environment|cron|chfn|chsh|runuser|su|polkit-1)$'
+  local pam_stock_succeed='^(su|su-l|runuser|cron|polkit-1|gdm-launch-environment|lightdm-greeter)$'
   if grep -rnE '(nullok_secure|nullok|pam_permit\.so|pam_exec\.so|pam_succeed_if\.so)' /etc/pam.d/ >/dev/null 2>&1; then
     while IFS= read -r hit; do
       # Ignore commented lines
       [[ "$hit" =~ :[0-9]+:[[:space:]]*# ]] && continue
-      if [[ "$hit" == *nullok* ]]; then
+      file="${hit%%:*}"
+      rest="${hit#*:}"
+      content="${rest#*:}"
+      fname="${file##*/}"
+      if [[ "$content" == *nullok* ]]; then
         finding HIGH "Null password auth allowed in PAM: $hit"
-      else
+      elif [[ "$content" == *pam_exec.so* ]]; then
         finding CRITICAL "Suspicious PAM module (review for backdoor): $hit"
+      elif [[ "$content" == *pam_permit.so* ]]; then
+        # Skip standard pam-auth-update required tail lines in stock files
+        if [[ "$content" != *sufficient* && "$content" =~ required[[:space:]].*pam_permit\.so && "$fname" =~ $pam_stock_permit ]]; then
+          continue
+        fi
+        finding CRITICAL "Suspicious pam_permit.so rule (review for backdoor): $hit"
+      elif [[ "$content" == *pam_succeed_if.so* ]]; then
+        if [[ "$content" != *nopasswdlogin* ]]; then
+          if [[ "$content" =~ (uid[[:space:]]+eq[[:space:]]+0|user[[:space:]]*=[[:space:]]*root|quiet_fail) || "$fname" =~ $pam_stock_succeed ]]; then
+            continue
+          fi
+        fi
+        finding CRITICAL "Suspicious pam_succeed_if.so rule (review for backdoor): $hit"
       fi
     done < <(grep -rnE '(nullok_secure|nullok|pam_permit\.so|pam_exec\.so|pam_succeed_if\.so)' /etc/pam.d/ 2>/dev/null || true)
   fi
@@ -986,19 +1011,28 @@ sec_passwords() {
   fi
 
   # 2. /etc/login.defs aging & umask
-  local max_days min_days warn_days
+  local max_days min_days warn_days umask_val
   max_days="$(awk '/^[[:space:]]*PASS_MAX_DAYS[[:space:]]+/ {print $2}' /etc/login.defs 2>/dev/null | tail -n1)"
   min_days="$(awk '/^[[:space:]]*PASS_MIN_DAYS[[:space:]]+/ {print $2}' /etc/login.defs 2>/dev/null | tail -n1)"
   warn_days="$(awk '/^[[:space:]]*PASS_WARN_AGE[[:space:]]+/ {print $2}' /etc/login.defs 2>/dev/null | tail -n1)"
+  umask_val="$(awk '/^[[:space:]]*UMASK[[:space:]]+/ {print $2}' /etc/login.defs 2>/dev/null | tail -n1)"
 
-  if [[ "${max_days:-99999}" -gt 90 || "${min_days:-0}" -lt 7 || "${warn_days:-0}" -lt 14 ]]; then
-    finding HIGH "/etc/login.defs aging weak (MAX=${max_days:-unset}, MIN=${min_days:-unset}, WARN=${warn_days:-unset}; target 90/7/14)."
+  if [[ "${max_days:-99999}" -gt 90 || "${min_days:-0}" -lt 7 || "${warn_days:-0}" -lt 14 || ( "$umask_val" != "027" && "$umask_val" != "077" ) ]]; then
+    finding HIGH "/etc/login.defs policy weak (MAX=${max_days:-unset}, MIN=${min_days:-unset}, WARN=${warn_days:-unset}, UMASK=${umask_val:-unset}; target 90/7/14, 027)."
     if ask_yes_no "Set PASS_MAX_DAYS=90, PASS_MIN_DAYS=7, PASS_WARN_AGE=14, UMASK=027 in /etc/login.defs?"; then
       backup_file /etc/login.defs
-      sed -i -E 's/^[[:space:]]*PASS_MAX_DAYS.*/PASS_MAX_DAYS\t90/' /etc/login.defs
-      sed -i -E 's/^[[:space:]]*PASS_MIN_DAYS.*/PASS_MIN_DAYS\t7/' /etc/login.defs
-      sed -i -E 's/^[[:space:]]*PASS_WARN_AGE.*/PASS_WARN_AGE\t14/' /etc/login.defs
-      sed -i -E 's/^[[:space:]]*UMASK.*/UMASK\t\t027/' /etc/login.defs
+      local kv key val
+      for kv in "PASS_MAX_DAYS:90" "PASS_MIN_DAYS:7" "PASS_WARN_AGE:14" "UMASK:027"; do
+        key="${kv%%:*}"
+        val="${kv#*:}"
+        if grep -qE "^[[:space:]]*${key}[[:space:]]+" /etc/login.defs; then
+          sed -i -E "s|^[[:space:]]*${key}[[:space:]]+.*|${key}\t${val}|" /etc/login.defs
+        elif grep -qE "^#[[:space:]]*${key}[[:space:]]+[0-9]+" /etc/login.defs; then
+          sed -i -E "0,/^#[[:space:]]*${key}[[:space:]]+[0-9]+/s||${key}\t${val}|" /etc/login.defs
+        else
+          printf '%s\t%s\n' "$key" "$val" >> /etc/login.defs
+        fi
+      done
       finding FIXED "Hardened /etc/login.defs (90/7/14, UMASK 027)."
     fi
   fi
@@ -1067,7 +1101,7 @@ sec_sudoers() {
     [[ "$hit" =~ :[0-9]+:[[:space:]]*# ]] && continue
     [[ "$hit" =~ $SCORING_REGEX ]] && continue
     finding HIGH "Risky sudoers rule: $hit"
-  done < <(grep -rnE '(NOPASSWD|!authenticate|!env_reset|ALL=\(ALL.*\)[[:space:]]+NOPASSWD)' /etc/sudoers /etc/sudoers.d/ 2>/dev/null || true)
+  done < <(grep -rnE --exclude=README --exclude='*~' '(NOPASSWD|!authenticate|!env_reset|ALL=\(ALL.*\)[[:space:]]+NOPASSWD)' /etc/sudoers /etc/sudoers.d/ 2>/dev/null || true)
 
   if ! visudo -c >/dev/null 2>&1; then
     finding CRITICAL "visudo -c reported syntax errors in sudoers!"
@@ -1256,10 +1290,11 @@ sec_services() {
 
   local svc
   local check_svcs=(
-    apache2 nginx vsftpd proftpd smbd nmbd telnetd inetd xinetd
-    snmpd cups avahi-daemon rpcbind nfs-server bind9 named
+    apache2 nginx vsftpd proftpd pure-ftpd smbd nmbd telnetd inetd xinetd
+    snmpd rpcbind nfs-server bind9 named
     postfix dovecot mysql mariadb postgresql squid
   )
+  local desktop_svcs=(cups avahi-daemon)
 
   for svc in "${check_svcs[@]}"; do
     if systemctl is-active --quiet "$svc" 2>/dev/null || systemctl is-enabled --quiet "$svc" 2>/dev/null; then
@@ -1267,6 +1302,20 @@ sec_services() {
         finding INFO "Critical service '$svc' is active (protected)."
       else
         finding HIGH "Non-critical service '$svc' is enabled/running."
+        if ask_yes_no "Stop and disable '$svc'?" destructive; then
+          systemctl disable --now "$svc" 2>/dev/null || true
+          finding FIXED "Stopped and disabled $svc."
+        fi
+      fi
+    fi
+  done
+
+  for svc in "${desktop_svcs[@]}"; do
+    if systemctl is-active --quiet "$svc" 2>/dev/null || systemctl is-enabled --quiet "$svc" 2>/dev/null; then
+      if is_critical_service "$svc"; then
+        finding INFO "Critical service '$svc' is active (protected)."
+      else
+        finding WARN "Non-critical service '$svc' is enabled/running (desktop printing/mDNS service — disable only if not needed)."
         if ask_yes_no "Stop and disable '$svc'?" destructive; then
           systemctl disable --now "$svc" 2>/dev/null || true
           finding FIXED "Stopped and disabled $svc."
@@ -1425,7 +1474,7 @@ sec_software() {
     hydra hydra-gtk john john-data nmap zenmap wireshark wireshark-qt tshark
     ophcrack aircrack-ng nikto sqlmap metasploit-framework medusa hashcat
     netcat-traditional ncat socat kismet ettercap-common ettercap-graphical
-    dsniff tcpdump rsh-client rsh-server telnet telnetd talk talkd
+    dsniff rsh-client rsh-server telnet telnetd talk talkd
     aisleriot gnome-mahjongg gnome-mines gnome-sudoku freeciv minetest
     transmission transmission-gtk deluge qbittorrent vuze amule
   )
@@ -1440,7 +1489,7 @@ sec_software() {
   local found=()
   for p in "${check_list[@]}"; do
     [[ -z "$p" ]] && continue
-    if dpkg -s "$p" >/dev/null 2>&1; then
+    if dpkg-query -W -f='${Status}\n' "$p" 2>/dev/null | grep -qx 'install ok installed'; then
       # Skip if tied to a Critical Service
       if is_critical_service "$p"; then
         finding INFO "Skipping '$p' because it matches Critical Services."
@@ -1450,6 +1499,13 @@ sec_software() {
       finding HIGH "Potentially prohibited package installed: $p"
     fi
   done
+
+  # tcpdump is often preinstalled on Ubuntu/Mint — warn separately unless listed in README
+  if ! in_list "tcpdump" "$PROHIBITED_SOFTWARE"; then
+    if dpkg-query -W -f='${Status}\n' tcpdump 2>/dev/null | grep -qx 'install ok installed'; then
+      finding WARN "Package 'tcpdump' is installed (often preinstalled on Ubuntu/Mint — review against README before removing)."
+    fi
+  fi
 
   if (( ${#found[@]} > 0 )); then
     echo "  Matched packages: ${found[*]}"
@@ -1473,11 +1529,15 @@ sec_files() {
   local f
   while IFS= read -r f; do
     [[ -n "$f" ]] && media+=("$f")
-  done < <(find /home -type f \( \
+  done < <(find /home \
+    \( -name '.cache' -o -name '.mozilla' -o -name '.config' -o -name '.local' \
+       -o -name '.thunderbird' -o -name '.vscode' -o -name '.steam' \
+       -o -name '.npm' -o -name '.cargo' \) -prune -o \
+    -type f \( \
       -iname '*.mp3' -o -iname '*.mp4' -o -iname '*.wav' -o -iname '*.flac' \
       -o -iname '*.ogg' -o -iname '*.avi' -o -iname '*.mkv' -o -iname '*.mov' \
       -o -iname '*.wma' -o -iname '*.m4a' -o -iname '*.aac' \
-    \) 2>/dev/null | head -n 100)
+    \) -print 2>/dev/null | head -n 100)
 
   if (( ${#media[@]} > 0 )); then
     for f in "${media[@]}"; do
@@ -1507,21 +1567,37 @@ sec_backdoors() {
     finding CRITICAL "Suspicious running process: $proc"
   done < <(ps -eo pid,user,cmd --no-headers | grep -iE '(\bnc\b|\bncat\b|\bnetcat\b|\bsocat\b|/dev/tcp/|bash -i|python.*pty\.spawn)' | grep -v grep || true)
 
-  # 2. Cron jobs
-  local cronf
+  # 2. Cron jobs (ignore comments and unmodified packaged /etc/cron.d entries for weak patterns)
+  local cronf cron_hi cron_lo cron_pkg
   for cronf in /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/*; do
     [[ -f "$cronf" ]] || continue
-    if grep -qE '(nc |ncat|netcat|bash -i|/dev/tcp|curl|wget|python|perl|php|chmod \+s)' "$cronf" 2>/dev/null; then
+    cron_hi="$(grep -nE '(\bnc\b|\bncat\b|\bnetcat\b|bash -i|/dev/tcp/|chmod \+s|mkfifo)' "$cronf" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+    if [[ -n "$cron_hi" ]]; then
       finding CRITICAL "Suspicious cron entry in $cronf:"
-      grep -nE '(nc |ncat|netcat|bash -i|/dev/tcp|curl|wget|python|perl|php|chmod \+s)' "$cronf" | sed 's/^/    /' | tee -a "$REPORT_FILE"
+      printf '%s\n' "$cron_hi" | sed 's/^/    /' | tee -a "$REPORT_FILE"
+    fi
+    cron_lo="$(grep -nE '(curl|wget|python|perl|php)' "$cronf" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+    if [[ -n "$cron_lo" ]]; then
+      if [[ "$cronf" == /etc/cron.d/* ]]; then
+        cron_pkg="$(dpkg -S "$cronf" 2>/dev/null | head -n1 | cut -d: -f1 || true)"
+        if [[ -n "$cron_pkg" ]] && ! dpkg -V "$cron_pkg" 2>/dev/null | grep -qE " ${cronf}$"; then
+          continue
+        fi
+      fi
+      finding CRITICAL "Suspicious cron entry in $cronf:"
+      printf '%s\n' "$cron_lo" | sed 's/^/    /' | tee -a "$REPORT_FILE"
     fi
   done
 
-  # 3. Non-packaged systemd units in /etc/systemd/system
-  local unit
+  # 3. Non-packaged systemd units in /etc/systemd/system (skip snaps and VM guest tools)
+  local unit unit_base
   for unit in /etc/systemd/system/*.service /etc/systemd/system/*.timer; do
     [[ -f "$unit" && ! -L "$unit" ]] || continue
     [[ "$unit" =~ $SCORING_REGEX ]] && continue
+    unit_base="${unit##*/}"
+    case "$unit_base" in
+      snap-*|*vmware*|*vmtools*|*open-vm-tools*|*vbox*|*virtualbox*) continue ;;
+    esac
     if ! dpkg -S "$unit" >/dev/null 2>&1; then
       finding WARN "Custom (non-packaged) systemd unit: $unit"
     fi
@@ -1535,10 +1611,11 @@ sec_backdoors() {
     finding WARN "/etc/rc.local contains active commands — inspect manually!"
   fi
 
-  # 5. /etc/hosts hijack check (ignore normal localhost and 127.0.1.1 <hostname>)
+  # 5. /etc/hosts hijack check (ignore normal localhost, ip6-, 127.0.1.1, and <hostname>)
   local hline
   while IFS= read -r hline; do
     [[ "$hline" =~ ^[[:space:]]*(#|$) ]] && continue
+    [[ "$hline" =~ ^127\.0\.1\.1[[:space:]] ]] && continue
     [[ "$hline" =~ localhost|ip6-|${HOST_NAME} ]] && continue
     finding WARN "Non-standard /etc/hosts entry (check for update hijack): $hline"
   done < /etc/hosts
@@ -1549,12 +1626,13 @@ sec_backdoors() {
     [[ -s "$ak" ]] && finding WARN "SSH authorized_keys file present: $ak"
   done
 
-  # 7. Linux file capabilities (getcap)
+  # 7. Linux file capabilities (getcap — avoid substring false positives like startup/target)
   if command -v getcap >/dev/null 2>&1; then
     local cap
     while IFS= read -r cap; do
       [[ -z "$cap" ]] && continue
-      if [[ "$cap" =~ (cap_setuid|cap_dac_override|cap_sys_admin|python|perl|bash|vim|tar|find) ]]; then
+      if [[ "$cap" =~ (cap_setuid|cap_dac_override|cap_sys_admin) ]] || \
+         [[ "$cap" =~ (^|/)(python[0-9.]*|perl[0-9.]*|bash|sh|dash|vim|tar|find)([[:space:]]|$) ]]; then
         finding CRITICAL "Dangerous file capability: $cap"
       fi
     done < <(getcap -r / 2>/dev/null || true)
@@ -1570,11 +1648,11 @@ sec_backdoors() {
     done
   fi
 
-  # 9. Modified packaged binaries (dpkg -V, /bin /usr/bin /sbin /usr/sbin)
+  # 9. Modified packaged binaries (dpkg -V, checksum-modified /bin /usr/bin /sbin /usr/sbin)
   local dv
   while IFS= read -r dv; do
     [[ -n "$dv" ]] && finding WARN "Modified packaged binary (dpkg -V): $dv"
-  done < <(dpkg -V 2>/dev/null | grep -E ' (/usr)?/(s?bin)/' | head -n 20)
+  done < <(dpkg -V 2>/dev/null | grep -E '^..5.* (/usr)?/(s?bin)/' | head -n 20)
 }
 
 # -----------------------------------------------------------------------------
@@ -1652,15 +1730,31 @@ sec_desktop() {
   banner "16. Login Manager (LightDM / GDM3)"
 
   if [[ -d /etc/lightdm ]]; then
-    if ask_yes_no "Disable LightDM guest login and autologin (/etc/lightdm/lightdm.conf.d/99-cp-super.conf)?"; then
+    local conf="/etc/lightdm/lightdm.conf.d/99-cp-super.conf"
+    local disable_guest=0 disable_auto=0
+    local auto_hits=""
+    auto_hits="$(grep -rnE '^[[:space:]]*autologin-user[[:space:]]*=[[:space:]]*[^[:space:]#]+' /etc/lightdm/ 2>/dev/null || true)"
+
+    if ask_yes_no "Disable LightDM guest login (allow-guest=false in $conf)?"; then
+      disable_guest=1
+    fi
+
+    if [[ -n "$auto_hits" ]]; then
+      finding WARN "LightDM autologin is currently enabled (check README before disabling!):"
+      printf '%s\n' "$auto_hits" | sed 's/^/    /' | tee -a "$REPORT_FILE"
+      if ask_yes_no "Disable LightDM autologin-user (check README first!)?"; then
+        disable_auto=1
+      fi
+    fi
+
+    if (( disable_guest == 1 || disable_auto == 1 )); then
       mkdir -p /etc/lightdm/lightdm.conf.d
-      local conf="/etc/lightdm/lightdm.conf.d/99-cp-super.conf"
       [[ -f "$conf" ]] && backup_file "$conf" || record_created_file "$conf"
-      cat > "$conf" <<'EOF'
-[Seat:*]
-allow-guest=false
-autologin-user=
-EOF
+      {
+        echo "[Seat:*]"
+        (( disable_guest == 1 )) && echo "allow-guest=false"
+        (( disable_auto == 1 )) && echo "autologin-user="
+      } > "$conf"
       finding FIXED "Hardened LightDM via $conf."
     fi
   elif [[ -f /etc/gdm3/daemon.conf ]]; then
