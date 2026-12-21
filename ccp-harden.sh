@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.1.0"
+SCRIPT_VERSION="2.2.0"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -53,6 +53,7 @@ AUTHORIZED_ADMINS=""
 AUTHORIZED_USERS=""
 CRITICAL_SERVICES=""
 PROHIBITED_SOFTWARE=""
+CUSTOM_GROUP_ADDS=""
 NEW_PASSWORD=""
 EXTRA_PORTS=""
 README_LOADED=0
@@ -125,7 +126,13 @@ SERVICE_CATALOG=(
   "exim exim4 smtp mail|exim4 exim4-daemon-light exim4-daemon-heavy|exim4.service|25/tcp|situational"
   "sendmail smtp mail|sendmail|sendmail.service|25/tcp|situational"
   "dovecot imap pop3 mail|dovecot-core dovecot-imapd dovecot-pop3d|dovecot.service|110/tcp 143/tcp 993/tcp 995/tcp|situational"
-  "snmp snmpd|snmpd|snmpd.service|161/udp|situational"
+  "snmp snmpd snmptrapd|snmpd snmp snmptrapd|snmpd.service snmptrapd.service|161/udp|situational"
+  "nagios nrpe|nagios-nrpe-server|nagios-nrpe-server.service|5666/tcp|situational"
+  "zabbix|zabbix-agent zabbix-agent2|zabbix-agent.service zabbix-agent2.service|10050/tcp|situational"
+  "puppet|puppet puppet-agent|puppet.service||situational"
+  "salt|salt-minion|salt-minion.service||situational"
+  "cockpit|cockpit cockpit-ws|cockpit.socket cockpit.service|9090/tcp|situational"
+  "webmin|webmin|webmin.service|10000/tcp|situational"
   "cups print printer|cups cups-daemon|cups.service cups.socket cups.path cups-browsed.service|631/tcp|desktop"
   "avahi mdns|avahi-daemon|avahi-daemon.service avahi-daemon.socket||desktop"
   "telnet telnetd|telnetd inetutils-telnetd telnetd-ssl|telnet.socket inetutils-telnetd.service|23/tcp|bad"
@@ -549,6 +556,11 @@ OTHER_HDR_RE = re.compile(
 PW_LINE_RE = re.compile(r"^password\s*:", re.I)
 BULLET_RE = re.compile(r"^[*\u2022\-]+\s+")
 SVC_TOKEN_RE = re.compile(r"^[a-zA-Z0-9._-]{2,32}$")
+GROUP_ADD_RES = [
+    re.compile(r"add\s+(?:the\s+)?user\s+[\"'“”]?([a-zA-Z_][a-zA-Z0-9._-]*)[\"'“”]?\s+to\s+(?:the\s+)?[\"'“”]?([a-zA-Z_][a-zA-Z0-9._-]*)[\"'“”]?\s+group", re.I),
+    re.compile(r"add\s+[\"'“”]?([a-zA-Z_][a-zA-Z0-9._-]*)[\"'“”]?\s+to\s+(?:the\s+)?group\s+[\"'“”]?([a-zA-Z_][a-zA-Z0-9._-]*)[\"'“”]?", re.I),
+    re.compile(r"(?:user\s+)?[\"'“”]?([a-zA-Z_][a-zA-Z0-9._-]*)[\"'“”]?\s+(?:must|should)\s+be\s+(?:a\s+member\s+of|in)\s+(?:the\s+)?[\"'“”]?([a-zA-Z_][a-zA-Z0-9._-]*)[\"'“”]?\s+group", re.I),
+]
 
 
 class ReadmeParser(HTMLParser):
@@ -702,6 +714,7 @@ admins = []
 users = []
 services = []
 prohib = []
+group_adds = []
 
 for kind, text in parser.events:
     text = re.sub(r"[ \t]+", " ", text.replace("\xa0", " ")).strip()
@@ -710,6 +723,12 @@ for kind, text in parser.events:
         continue
     if not text:
         continue
+
+    for gre in GROUP_ADD_RES:
+        for mg in gre.finditer(text):
+            gu, gg = mg.group(1), mg.group(2)
+            if gu.lower() not in STOPWORDS and gg.lower() not in STOPWORDS:
+                group_adds.append(f"{gu}:{gg}")
 
     m_adm = ADMIN_HDR_RE.match(text)
     m_usr = USER_HDR_RE.match(text)
@@ -763,20 +782,23 @@ admin_set = {a.lower() for a in admins}
 users = [u for u in dedupe(users) if u.lower() not in admin_set]
 services = dedupe(services)
 prohib = dedupe(prohib)
+group_adds = dedupe(group_adds)
 
 print("ADMINS=" + " ".join(admins))
 print("USERS=" + " ".join(users))
 print("SERVICES=" + " ".join(services))
 print("PROHIB=" + " ".join(prohib))
+print("GROUP_ADDS=" + " ".join(group_adds))
 PYEOF
 )"; then
       local k v
       while IFS='=' read -r k v; do
         case "$k" in
-          ADMINS)   admins="$v" ;;
-          USERS)    users="$v" ;;
-          SERVICES) services="$v" ;;
-          PROHIB)   prohib="$v" ;;
+          ADMINS)     admins="$v" ;;
+          USERS)      users="$v" ;;
+          SERVICES)   services="$v" ;;
+          PROHIB)     prohib="$v" ;;
+          GROUP_ADDS) CUSTOM_GROUP_ADDS="$(normalize_list "$v")" ;;
         esac
       done <<< "$parsed"
     fi
@@ -1042,6 +1064,7 @@ confirm_scenario_inputs() {
     echo "  Authorized Admins:      ${AUTHORIZED_ADMINS:-<none>}"
     echo "  Authorized Users:       ${AUTHORIZED_USERS:-<none>}"
     echo "  Critical Services:      ${CRITICAL_SERVICES:-<none>}"
+    echo "  Custom Group Adds:      ${CUSTOM_GROUP_ADDS:-<none>}"
     echo "  Auto-Detected Bad Apps: ${auto_prohib:-<none found yet>} (built-in hacking/games/P2P/remote DB + Section:games)"
     echo "  Extra README Prohibit:  ${PROHIBITED_SOFTWARE:-<none>}"
     echo "  Current Admin (safe):   ${CURRENT_ADMIN:-root}"
@@ -1265,6 +1288,30 @@ sec_users() {
         done
       fi
     fi
+  fi
+
+  # 8b. Apply custom README group assignments (e.g., bselmy:queensguard)
+  if [[ -n "$CUSTOM_GROUP_ADDS" ]]; then
+    local pair gu gg
+    for pair in $CUSTOM_GROUP_ADDS; do
+      gu="${pair%%:*}"
+      gg="${pair#*:}"
+      [[ -n "$gu" && -n "$gg" && "$gu" != "$gg" ]] || continue
+      if ! id "$gu" >/dev/null 2>&1; then
+        finding WARN "README requests adding '$gu' to group '$gg', but user '$gu' does not exist."
+        continue
+      fi
+      if id -nG "$gu" 2>/dev/null | tr ' ' '\n' | grep -qx "$gg"; then
+        finding INFO "User '$gu' is already in group '$gg' (README requirement)."
+      else
+        finding HIGH "README requires user '$gu' to be in group '$gg'!"
+        if ask_yes_no "Add user '$gu' to group '$gg' (creating group if missing)?"; then
+          backup_file /etc/group
+          getent group "$gg" >/dev/null 2>&1 || groupadd "$gg" 2>/dev/null || true
+          usermod -aG "$gg" "$gu" >/dev/null 2>&1 && finding FIXED "Added '$gu' to group '$gg'."
+        fi
+      fi
+    done
   fi
 
   # 9. Lock root password LAST (only after sudo sync verified!)
@@ -2018,14 +2065,14 @@ sec_services() {
       fi
     fi
 
-    # Offer package purge for insecure 'bad' services if installed
-    if [[ "$tier" == "bad" ]]; then
+    # Offer package purge for non-critical 'bad' OR 'situational' services if installed
+    if [[ "$tier" == "bad" || "$tier" == "situational" ]]; then
       bad_pkgs=""
       for u in $pkgs; do
         pkg_installed "$u" && bad_pkgs+=" $u"
       done
       if [[ -n "$bad_pkgs" ]]; then
-        finding HIGH "Insecure legacy service package(s) installed:$bad_pkgs"
+        finding HIGH "Non-critical $tier service package(s) installed:$bad_pkgs"
         if ask_yes_no "Safely purge:$bad_pkgs ?" destructive; then
           remove_packages $bad_pkgs
         fi
@@ -2344,20 +2391,60 @@ sec_kernel() {
   finding INFO "Detected $drifts sysctl parameter(s) differing from hardened defaults."
 
   if ask_yes_no "Apply all ${#sysctl_kv[@]} sysctl settings to /etc/sysctl.conf, neutralize conflicting drop-ins, and disable core dumps?"; then
-    local conf="/etc/sysctl.conf" dropin
+    local conf="/etc/sysctl.conf" dropin real_conf real_dropin esc_k
+    real_conf="$(readlink -f "$conf" 2>/dev/null || echo "$conf")"
+
+    # Clean any prior # DISABLED-BY-CCP lines left in /etc/sysctl.conf by older versions
+    if [[ -f "$conf" ]] && grep -q '# DISABLED-BY-CCP:' "$conf"; then
+      backup_file "$conf"
+      sed -i -E '/^# DISABLED-BY-CCP: /d' "$conf"
+    fi
+
+    # Collect real (non-symlink) drop-ins + unowned vendor sysctl files
+    local dropins=()
+    for dropin in /etc/sysctl.d/*.conf /run/sysctl.d/*.conf; do
+      [[ -f "$dropin" && ! -L "$dropin" ]] || continue
+      real_dropin="$(readlink -f "$dropin" 2>/dev/null || echo "$dropin")"
+      [[ "$real_dropin" == "$real_conf" ]] && continue
+      dropins+=("$dropin")
+    done
+    for dropin in /usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf /lib/sysctl.d/*.conf; do
+      [[ -f "$dropin" && ! -L "$dropin" ]] || continue
+      if not_owned "$dropin"; then
+        dropins+=("$dropin")
+      fi
+    done
+
     for item in "${sysctl_kv[@]}"; do
       k="${item%%=*}"; v="${item#*=}"
+      esc_k="$(printf '%s' "$k" | sed -E 's/[.[\*^$()+?{|]/\\&/g')"
       set_kv_file "$conf" "$k" " = " "$v"
-      for dropin in /etc/sysctl.d/*.conf /run/sysctl.d/*.conf; do
-        [[ -f "$dropin" ]] || continue
-        if grep -qE "^[[:space:]]*${k}[[:space:]]*=" "$dropin"; then
+      for dropin in "${dropins[@]}"; do
+        if grep -qE "^[[:space:]]*${esc_k}[[:space:]]*=" "$dropin" && \
+           ! grep -qE "^[[:space:]]*${esc_k}[[:space:]]*=[[:space:]]*${v}[[:space:]]*$" "$dropin"; then
           backup_file "$dropin"
-          sed -i -E "s|^[[:space:]]*(${k}[[:space:]]*=.*)|# DISABLED-BY-CCP: \1|" "$dropin"
+          sed -i -E "s|^[[:space:]]*(${esc_k}[[:space:]]*=.*)|# DISABLED-BY-CCP: \1|" "$dropin"
         fi
       done
     done
+
     sysctl --system >/dev/null 2>&1 || true
-    finding FIXED "Applied ${#sysctl_kv[@]} sysctl settings to /etc/sysctl.conf and reloaded."
+
+    # Enforce directly via sysctl -w and verify every live key
+    local still_wrong=0
+    for item in "${sysctl_kv[@]}"; do
+      k="${item%%=*}"; v="${item#*=}"
+      cur="$(sysctl -n "$k" 2>/dev/null || echo "N/A")"
+      if [[ "$cur" != "N/A" && "$cur" != "$v" ]]; then
+        sysctl -w "${k}=${v}" >/dev/null 2>&1 || true
+        cur="$(sysctl -n "$k" 2>/dev/null || echo "N/A")"
+        if [[ "$cur" != "$v" ]]; then
+          still_wrong=$((still_wrong + 1))
+          finding WARN "Sysctl '$k' remained '$cur' (wanted '$v')."
+        fi
+      fi
+    done
+    finding FIXED "Applied ${#sysctl_kv[@]} sysctl settings to /etc/sysctl.conf (remaining drift: $still_wrong)."
 
     # Disable core dumps in limits.conf, limits.d, and systemd coredump.conf
     if [[ -f /etc/security/limits.conf ]]; then
@@ -2387,11 +2474,18 @@ sec_kernel() {
 sec_software() {
   banner "10. Prohibited Software (Auto DB + Section:games + Snap/Flatpak/Loose)"
 
-  local found_hacking=() found_games=() found_p2p=() found_remote=() found_readme=() review=()
+  local found_hacking=() found_games=() found_p2p=() found_remote=() found_readme=() found_rc=() review=()
   local st sec pkg
   while IFS=$'\t' read -r st sec pkg; do
-    [[ "$st" == "install ok installed" && -n "$pkg" ]] || continue
+    [[ -n "$pkg" ]] || continue
     [[ "$pkg" =~ $SCORING_REGEX ]] && continue
+    if [[ "$st" == "deinstall ok config-files" ]]; then
+      if [[ "$pkg" =~ $RE_PROHIB_HACKING ]] || [[ "$pkg" =~ $RE_PROHIB_GAMES ]] || ([[ "$sec" =~ $RE_SEC_GAMES ]] && [[ ! "$pkg" =~ $RE_GAME_SKIP ]]) || [[ "$pkg" =~ $RE_PROHIB_P2P ]] || [[ "$pkg" =~ $RE_PROHIB_REMOTE ]] || in_list "$pkg" "$PROHIBITED_SOFTWARE"; then
+        found_rc+=("$pkg")
+      fi
+      continue
+    fi
+    [[ "$st" == "install ok installed" ]] || continue
     if is_critical_service "$pkg"; then
       finding INFO "Skipping '$pkg' because it matches Critical Services."
       continue
@@ -2450,6 +2544,14 @@ sec_software() {
       if ask_yes_no "Safely purge extra README prohibited packages (${#found_readme[@]} pkg(s))?" destructive; then
         remove_packages "${found_readme[@]}"
       fi
+    fi
+  fi
+
+  if (( ${#found_rc[@]} > 0 )); then
+    finding WARN "Residual config files (rc) left from removed prohibited package(s): ${found_rc[*]}"
+    if ask_yes_no "Purge leftover config files for ${#found_rc[@]} removed package(s)?" destructive; then
+      apt-get purge -y -q -o DPkg::Lock::Timeout=180 "${found_rc[@]}" >/dev/null 2>&1 || true
+      finding FIXED "Purged residual configs: ${found_rc[*]}"
     fi
   fi
 
@@ -2866,17 +2968,23 @@ EOF
     finding FIXED "Configured daily automatic updates."
   fi
 
-  # 5. Count pending updates & run dist-upgrade + snap refresh
+  # 5. Count pending updates, highlight critical apps, & run dist-upgrade + snap refresh
   if [[ "$MODE" == "audit" ]]; then
     local pend
     pend="$(apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep -c '^Inst ' || echo 0)"
     finding INFO "Pending APT upgrades (simulated dist-upgrade): $pend"
-  elif ask_yes_no "Run apt-get update, apt-get dist-upgrade, and snap refresh now?"; then
-    apt-get update -q && apt-get dist-upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
-    if command -v snap >/dev/null 2>&1; then
-      snap refresh 2>/dev/null || true
+  else
+    apt_update_once
+    local crit_up
+    crit_up="$(apt list --upgradable 2>/dev/null | grep -E '^(chromium|chromium-browser|firefox|firefox-esr|openssh-server|openssl|sudo|linux-image)' | cut -d/ -f1 | tr '\n' ' ' | xargs 2>/dev/null || true)"
+    [[ -n "$crit_up" ]] && finding HIGH "Critical packages with updates available: $crit_up"
+    if ask_yes_no "Run apt-get dist-upgrade and snap refresh now?"; then
+      apt-get dist-upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+      if command -v snap >/dev/null 2>&1; then
+        snap refresh 2>/dev/null || true
+      fi
+      finding FIXED "Completed dist-upgrade (and snap refresh if available)."
     fi
-    finding FIXED "Completed dist-upgrade (and snap refresh if available)."
   fi
 
   if [[ -f /var/run/reboot-required ]]; then
@@ -3173,49 +3281,52 @@ EOF
 # SECTION 17: Firefox prefs.js/user.js & Locked Security Policies
 # -----------------------------------------------------------------------------
 sec_browser() {
-  banner "17. Firefox prefs.js/user.js & Locked Security Policies"
+  banner "17. Firefox, Chromium & Chrome Security Policies"
 
-  if ! command -v firefox >/dev/null 2>&1 && ! command -v firefox-esr >/dev/null 2>&1 && [[ ! -d /etc/firefox && ! -d /etc/firefox-esr ]]; then
-    finding INFO "Firefox is not installed."
-    return 0
+  local has_ff=0
+  if command -v firefox >/dev/null 2>&1 || command -v firefox-esr >/dev/null 2>&1 || [[ -d /etc/firefox || -d /etc/firefox-esr ]]; then
+    has_ff=1
   fi
 
-  # 1. Scan & fix all 7 scored Firefox prefs in user profiles (deb & snap) + system pref files
-  local scored_prefs='(dom\.disable_open_during_load|xpinstall\.whitelist\.required|xpinstall\.signatures\.required|extensions\.blocklist\.enabled|browser\.safebrowsing\.malware\.enabled|browser\.safebrowsing\.phishing\.enabled|browser\.safebrowsing\.downloads\.enabled)'
-  local pf powner bad_pref
-  for pf in /root/.mozilla/firefox/*/prefs.js /root/.mozilla/firefox/*/user.js \
-            /home/*/.mozilla/firefox/*/prefs.js /home/*/.mozilla/firefox/*/user.js \
-            /home/*/snap/firefox/common/.mozilla/firefox/*/prefs.js /home/*/snap/firefox/common/.mozilla/firefox/*/user.js \
-            /etc/firefox/syspref.js /etc/firefox/pref/*.js /etc/firefox-esr/*.js; do
-    [[ -f "$pf" ]] || continue
-    bad_pref="$(grep -nE "(user_pref|pref|lockPref|defaultPref|sticky_pref)\(\"${scored_prefs}\",[[:space:]]*false\)" "$pf" 2>/dev/null || true)"
-    if [[ -n "$bad_pref" ]]; then
-      finding HIGH "Weakened Firefox preference(s) in $pf:"
-      printf '%s\n' "$bad_pref" | sed 's/^/    /' | tee -a "$REPORT_FILE"
-      powner="$(stat -c '%U' "$pf" 2>/dev/null || echo "")"
-      if [[ "$powner" != "root" && -n "$powner" ]] && pgrep -u "$powner" -x 'firefox|firefox-bin|firefox-esr' >/dev/null 2>&1; then
-        finding SKIP "Firefox is running for '$powner' — close Firefox before editing $pf."
-      elif ask_yes_no "Comment out weakened preference(s) in $pf?"; then
-        backup_file "$pf"
-        sed -i -E "/(user_pref|pref|lockPref|defaultPref|sticky_pref)\(\"${scored_prefs}\",[[:space:]]*false\)/ s|^|// DISABLED-BY-CCP: |" "$pf"
-        finding FIXED "Commented out weakened prefs in $pf."
+  if [[ $has_ff -eq 0 ]]; then
+    finding INFO "Firefox is not installed."
+  else
+    # 1. Scan & fix all 7 scored Firefox prefs in user profiles (deb & snap) + system pref files
+    local scored_prefs='(dom\.disable_open_during_load|xpinstall\.whitelist\.required|xpinstall\.signatures\.required|extensions\.blocklist\.enabled|browser\.safebrowsing\.malware\.enabled|browser\.safebrowsing\.phishing\.enabled|browser\.safebrowsing\.downloads\.enabled)'
+    local pf powner bad_pref
+    for pf in /root/.mozilla/firefox/*/prefs.js /root/.mozilla/firefox/*/user.js \
+              /home/*/.mozilla/firefox/*/prefs.js /home/*/.mozilla/firefox/*/user.js \
+              /home/*/snap/firefox/common/.mozilla/firefox/*/prefs.js /home/*/snap/firefox/common/.mozilla/firefox/*/user.js \
+              /etc/firefox/syspref.js /etc/firefox/pref/*.js /etc/firefox-esr/*.js; do
+      [[ -f "$pf" ]] || continue
+      bad_pref="$(grep -nE "(user_pref|pref|lockPref|defaultPref|sticky_pref)\(\"${scored_prefs}\",[[:space:]]*false\)" "$pf" 2>/dev/null || true)"
+      if [[ -n "$bad_pref" ]]; then
+        finding HIGH "Weakened Firefox preference(s) in $pf:"
+        printf '%s\n' "$bad_pref" | sed 's/^/    /' | tee -a "$REPORT_FILE"
+        powner="$(stat -c '%U' "$pf" 2>/dev/null || echo "")"
+        if [[ "$powner" != "root" && -n "$powner" ]] && pgrep -u "$powner" -x 'firefox|firefox-bin|firefox-esr' >/dev/null 2>&1; then
+          finding SKIP "Firefox is running for '$powner' — close Firefox before editing $pf."
+        elif ask_yes_no "Comment out weakened preference(s) in $pf?"; then
+          backup_file "$pf"
+          sed -i -E "/(user_pref|pref|lockPref|defaultPref|sticky_pref)\(\"${scored_prefs}\",[[:space:]]*false\)/ s|^|// DISABLED-BY-CCP: |" "$pf"
+          finding FIXED "Commented out weakened prefs in $pf."
+        fi
       fi
-    fi
-  done
+    done
 
-  # 2. Write LOCKED policies.json for Firefox and Firefox-ESR
-  local pol_dirs=(/etc/firefox/policies)
-  [[ -d /etc/firefox-esr || -x /usr/bin/firefox-esr ]] && pol_dirs+=(/etc/firefox-esr/policies)
+    # 2. Write LOCKED policies.json for Firefox and Firefox-ESR
+    local pol_dirs=(/etc/firefox/policies)
+    [[ -d /etc/firefox-esr || -x /usr/bin/firefox-esr ]] && pol_dirs+=(/etc/firefox-esr/policies)
 
-  local pol_dir pol_file
-  for pol_dir in "${pol_dirs[@]}"; do
-    pol_file="$pol_dir/policies.json"
-    if [[ ! -f "$pol_file" ]]; then
-      finding WARN "No locked Firefox policy at $pol_file."
-      if ask_yes_no "Write locked Firefox security policy at $pol_file?"; then
-        mkdir -p "$pol_dir"
-        record_created_file "$pol_file"
-        cat > "$pol_file" <<'EOF'
+    local pol_dir pol_file
+    for pol_dir in "${pol_dirs[@]}"; do
+      pol_file="$pol_dir/policies.json"
+      if [[ ! -f "$pol_file" ]]; then
+        finding WARN "No locked Firefox policy at $pol_file."
+        if ask_yes_no "Write locked Firefox security policy at $pol_file?"; then
+          mkdir -p "$pol_dir"
+          record_created_file "$pol_file"
+          cat > "$pol_file" <<'EOF'
 {
   "policies": {
     "DisableTelemetry": true,
@@ -3236,11 +3347,52 @@ sec_browser() {
   }
 }
 EOF
-        chmod 644 "$pol_file"
-        finding FIXED "Created locked Firefox policy at $pol_file."
+          chmod 644 "$pol_file"
+          finding FIXED "Created locked Firefox policy at $pol_file."
+        fi
+      else
+        finding INFO "Existing Firefox policy found at $pol_file — review manually for weakened entries."
+      fi
+    done
+  fi
+
+  # 3. Chromium & Google Chrome managed security policies
+  local ch_dirs=()
+  if command -v chromium >/dev/null 2>&1 || [[ -d /etc/chromium ]]; then
+    ch_dirs+=(/etc/chromium/policies/managed)
+  fi
+  if command -v chromium-browser >/dev/null 2>&1 || [[ -d /etc/chromium-browser ]]; then
+    ch_dirs+=(/etc/chromium-browser/policies/managed)
+  fi
+  if command -v google-chrome >/dev/null 2>&1 || [[ -d /etc/opt/chrome ]]; then
+    ch_dirs+=(/etc/opt/chrome/policies/managed)
+  fi
+
+  local cd_dir cd_file
+  for cd_dir in "${ch_dirs[@]}"; do
+    cd_file="$cd_dir/cp-super-policy.json"
+    if [[ ! -f "$cd_file" ]]; then
+      finding WARN "No managed Chromium/Chrome security policy at $cd_file."
+      if ask_yes_no "Write hardened Chromium/Chrome policy at $cd_file?"; then
+        mkdir -p "$cd_dir"
+        record_created_file "$cd_file"
+        cat > "$cd_file" <<'EOF'
+{
+  "SafeBrowsingEnabled": true,
+  "SafeBrowsingProtectionLevel": 1,
+  "DefaultPopupsSetting": 2,
+  "PasswordManagerEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "BlockThirdPartyCookies": true,
+  "MetricsReportingEnabled": false,
+  "BrowserSignin": 0
+}
+EOF
+        chmod 644 "$cd_file"
+        finding FIXED "Created Chromium/Chrome policy at $cd_file."
       fi
     else
-      finding INFO "Existing Firefox policy found at $pol_file — review manually for weakened entries."
+      finding INFO "Managed Chromium/Chrome policy already exists at $cd_file."
     fi
   done
 }
