@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.0.2"
+SCRIPT_VERSION="1.0.3"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -568,6 +568,13 @@ PYEOF
 
     local section="" line is_hdr="" low="" after="" item="" tok=""
     local stopwords=" none password passwords administrator administrators user users copyright reminders javascript answer var "
+    local re_user='^([a-zA-Z_][a-zA-Z0-9._-]{0,31})([[:space:]]+\([^)]{1,30}\))?$'
+    local re_hdr_adm='^authorized[[:space:]]+administrators?(:[[:space:]]*(.*))?$'
+    local re_hdr_usr='^authorized[[:space:]]+users?(:[[:space:]]*(.*))?$'
+    local re_hdr_svc='^critical[[:space:]]+services?(:[[:space:]]*(.*))?$'
+    local re_hdr_prh='^prohibited[[:space:]]+(software|packages|programs)(:[[:space:]]*(.*))?$'
+    local re_hdr_other='^(competition[[:space:]]+guidelines|scenario|forensics|reminders|notes|warning|disclaimer|copyright)([^a-zA-Z0-9_]|$)'
+    local re_pw='^password[[:space:]]*:'
     while IFS= read -r line; do
       [[ -z "$line" ]] && continue
       if [[ "$line" == "__END_BLOCK__" ]]; then
@@ -583,35 +590,35 @@ PYEOF
       fi
       low="${line,,}"
 
-      if [[ "$low" =~ ^authorized[[:space:]]+administrators?(:[[:space:]]*(.*))?$ ]]; then
+      if [[ "$low" =~ $re_hdr_adm ]]; then
         section="admins"
         after="${BASH_REMATCH[2]:-}"
         if [[ -n "$after" ]]; then
           IFS=',' read -ra _items <<< "$after"
           for item in "${_items[@]}"; do
             item="$(printf '%s' "$item" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
-            if [[ "$item" =~ ^([a-zA-Z_][a-zA-Z0-9._-]{0,31})([[:space:]]+\([^)]{1,30}\))?$ ]]; then
+            if [[ "$item" =~ $re_user ]]; then
               tok="${BASH_REMATCH[1]}"
               [[ "$stopwords" != *" ${tok,,} "* ]] && admins+=" $tok"
             fi
           done
         fi
         continue
-      elif [[ "$low" =~ ^authorized[[:space:]]+users?(:[[:space:]]*(.*))?$ ]]; then
+      elif [[ "$low" =~ $re_hdr_usr ]]; then
         section="users"
         after="${BASH_REMATCH[2]:-}"
         if [[ -n "$after" ]]; then
           IFS=',' read -ra _items <<< "$after"
           for item in "${_items[@]}"; do
             item="$(printf '%s' "$item" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
-            if [[ "$item" =~ ^([a-zA-Z_][a-zA-Z0-9._-]{0,31})([[:space:]]+\([^)]{1,30}\))?$ ]]; then
+            if [[ "$item" =~ $re_user ]]; then
               tok="${BASH_REMATCH[1]}"
               [[ "$stopwords" != *" ${tok,,} "* ]] && users+=" $tok"
             fi
           done
         fi
         continue
-      elif [[ "$low" =~ ^critical[[:space:]]+services?(:[[:space:]]*(.*))?$ ]]; then
+      elif [[ "$low" =~ $re_hdr_svc ]]; then
         section="services"
         after="${BASH_REMATCH[2]:-}"
         if [[ -n "$after" ]]; then
@@ -624,7 +631,7 @@ PYEOF
           done
         fi
         continue
-      elif [[ "$low" =~ ^prohibited[[:space:]]+(software|packages|programs)(:[[:space:]]*(.*))?$ ]]; then
+      elif [[ "$low" =~ $re_hdr_prh ]]; then
         section="prohib"
         after="${BASH_REMATCH[3]:-}"
         [[ -n "$after" ]] && prohib+=" $after"
@@ -632,24 +639,24 @@ PYEOF
       elif (( is_hdr == 1 )); then
         section=""
         continue
-      elif [[ "$low" =~ ^(competition[[:space:]]+guidelines|scenario|forensics|reminders|notes|warning|disclaimer|copyright)([^a-zA-Z0-9_]|$) ]]; then
+      elif [[ "$low" =~ $re_hdr_other ]]; then
         section=""
         continue
       fi
 
       case "$section" in
         admins)
-          [[ "$low" =~ ^password[[:space:]]*: ]] && continue
+          [[ "$low" =~ $re_pw ]] && continue
           item="$(printf '%s' "$line" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
-          if [[ "$item" =~ ^([a-zA-Z_][a-zA-Z0-9._-]{0,31})([[:space:]]+\([^)]{1,30}\))?$ ]]; then
+          if [[ "$item" =~ $re_user ]]; then
             tok="${BASH_REMATCH[1]}"
             [[ "$stopwords" != *" ${tok,,} "* ]] && admins+=" $tok"
           fi
           ;;
         users)
-          [[ "$low" =~ ^password[[:space:]]*: ]] && continue
+          [[ "$low" =~ $re_pw ]] && continue
           item="$(printf '%s' "$line" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
-          if [[ "$item" =~ ^([a-zA-Z_][a-zA-Z0-9._-]{0,31})([[:space:]]+\([^)]{1,30}\))?$ ]]; then
+          if [[ "$item" =~ $re_user ]]; then
             tok="${BASH_REMATCH[1]}"
             [[ "$stopwords" != *" ${tok,,} "* ]] && users+=" $tok"
           fi
@@ -972,6 +979,7 @@ sec_passwords() {
   local hit file rest content fname
   local pam_stock_permit='^(common-auth|common-account|common-password|common-session|lightdm-greeter|gdm-launch-environment|cron|chfn|chsh|runuser|su|polkit-1)$'
   local pam_stock_succeed='^(su|su-l|runuser|cron|polkit-1|gdm-launch-environment|lightdm-greeter)$'
+  local pam_benign_succeed='(uid[[:space:]]+eq[[:space:]]+0|user[[:space:]]*=[[:space:]]*root|quiet_fail)'
   if grep -rnE '(nullok_secure|nullok|pam_permit\.so|pam_exec\.so|pam_succeed_if\.so)' /etc/pam.d/ >/dev/null 2>&1; then
     while IFS= read -r hit; do
       # Ignore commented lines
@@ -992,7 +1000,7 @@ sec_passwords() {
         finding CRITICAL "Suspicious pam_permit.so rule (review for backdoor): $hit"
       elif [[ "$content" == *pam_succeed_if.so* ]]; then
         if [[ "$content" != *nopasswdlogin* ]]; then
-          if [[ "$content" =~ (uid[[:space:]]+eq[[:space:]]+0|user[[:space:]]*=[[:space:]]*root|quiet_fail) || "$fname" =~ $pam_stock_succeed ]]; then
+          if [[ "$content" =~ $pam_benign_succeed || "$fname" =~ $pam_stock_succeed ]]; then
             continue
           fi
         fi
@@ -1613,9 +1621,11 @@ sec_backdoors() {
 
   # 5. /etc/hosts hijack check (ignore normal localhost, ip6-, 127.0.1.1, and <hostname>)
   local hline
+  local re_blank='^[[:space:]]*(#|$)'
+  local re_local='^127\.0\.1\.1[[:space:]]'
   while IFS= read -r hline; do
-    [[ "$hline" =~ ^[[:space:]]*(#|$) ]] && continue
-    [[ "$hline" =~ ^127\.0\.1\.1[[:space:]] ]] && continue
+    [[ "$hline" =~ $re_blank ]] && continue
+    [[ "$hline" =~ $re_local ]] && continue
     [[ "$hline" =~ localhost|ip6-|${HOST_NAME} ]] && continue
     finding WARN "Non-standard /etc/hosts entry (check for update hijack): $hline"
   done < /etc/hosts
@@ -1629,10 +1639,11 @@ sec_backdoors() {
   # 7. Linux file capabilities (getcap — avoid substring false positives like startup/target)
   if command -v getcap >/dev/null 2>&1; then
     local cap
+    local re_cap_priv='(cap_setuid|cap_dac_override|cap_sys_admin)'
+    local re_cap_bin='(^|/)(python[0-9.]*|perl[0-9.]*|bash|sh|dash|vim|tar|find)([[:space:]]|$)'
     while IFS= read -r cap; do
       [[ -z "$cap" ]] && continue
-      if [[ "$cap" =~ (cap_setuid|cap_dac_override|cap_sys_admin) ]] || \
-         [[ "$cap" =~ (^|/)(python[0-9.]*|perl[0-9.]*|bash|sh|dash|vim|tar|find)([[:space:]]|$) ]]; then
+      if [[ "$cap" =~ $re_cap_priv ]] || [[ "$cap" =~ $re_cap_bin ]]; then
         finding CRITICAL "Dangerous file capability: $cap"
       fi
     done < <(getcap -r / 2>/dev/null || true)
