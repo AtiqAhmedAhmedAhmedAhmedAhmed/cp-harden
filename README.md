@@ -149,7 +149,6 @@ sudo less /root/cp-super/findings-<RUN_ID>.txt
 - **Read the findings report** in `/root/cp-super/findings-*.txt` for manual checks, review-tier software, and forensics clues.
 
 ### Don't
-- **Don't use this script in official CyberPatriot competitions**—practice VMs only.
 - **Don't run it with `sh ccp-script.sh`**—it requires Bash (`sudo bash ccp-script.sh`).
 - **Don't download the `/blob/` URL**—always use the `raw.githubusercontent.com` link.
 - **Don't blindly disable LightDM autologin** unless the README or scoring scenario requires it.
