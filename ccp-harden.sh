@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.2.0"
+SCRIPT_VERSION="2.3.0"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -2668,7 +2668,7 @@ sec_backdoors() {
   banner "12. Deep Persistence, Webshells & Backdoor Hunter"
   build_owned_db
 
-  local re_susp='(\bnc\b|\bncat\b|\bnetcat\b|\bsocat\b|/dev/tcp/|/dev/udp/|bash -i|sh -i|python.*pty\.spawn|python.* -c |perl.* -e |php.* -r |ruby.* -e |(curl|wget).*\|.*(ba)?sh|base64[[:space:]]+(-d|--decode)|chmod[[:space:]]+(\+s|4755)|mkfifo|xmrig|minerd|cryptonight|/tmp/\.[a-zA-Z0-9]|/dev/shm/)'
+  local re_susp='(\bnc\b|nc\.traditional|\bncat\b|\bnetcat\b|\bsocat\b|/dev/tcp/|/dev/udp/|bash -i|sh -i|python.*pty\.spawn|python.* -c |perl.* -e |php.* -r |ruby.* -e |(curl|wget).*\|.*(ba)?sh|base64[[:space:]]+(-d|--decode)|chmod[[:space:]]+(\+s|4755)|mkfifo|xmrig|minerd|cryptonight|/tmp/\.[a-zA-Z0-9]|/dev/shm/)'
 
   # 1. /etc/ld.so.preload
   if [[ -s /etc/ld.so.preload ]]; then
@@ -2680,7 +2680,7 @@ sec_backdoors() {
   fi
 
   # 2. Live listening backdoors (ss -tulpnH) & suspicious processes
-  local re_listen='^(nc|ncat|netcat|socat|python[0-9.]*|perl[0-9.]*|ruby|php[0-9.]*|bash|sh|dash|zsh|node|lua)$'
+  local re_listen='^(nc|nc\.traditional|ncat|netcat|socat|python[0-9.]*|perl[0-9.]*|ruby|php[0-9.]*|bash|sh|dash|zsh|node|lua)$'
   local re_ss_proc='users:\(\("([^"]+)",pid=([0-9]+)'
   local lline pid pname
   while IFS= read -r lline; do
@@ -2906,16 +2906,83 @@ sec_backdoors() {
 sec_updates() {
   banner "13. APT Sources, Daily Updates & Upgrades"
 
-  # 1. Audit APT sources & insecure flags
-  local sf
+  # 1. Audit & repair official APT repositories (Debian/Ubuntu/Mint) and insecure flags
+  local sf active_sources=""
   for sf in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
     [[ -f "$sf" ]] || continue
     if grep -qiE '(trusted=yes|allow-insecure=yes|Trusted:[[:space:]]*yes)' "$sf"; then
       finding HIGH "Insecure APT trust flag in $sf!"
     fi
   done
-  if ! grep -rqiE '(security\.debian\.org|debian-security|security\.ubuntu\.com|-security)' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
-    finding WARN "No official security repository detected in APT sources!"
+  active_sources="$(grep -hE '^[[:space:]]*(deb[[:space:]]|URIs:|Suites:)' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true)"
+
+  if [[ -f /etc/os-release ]]; then
+    local os_id="" os_codename="" ubuntu_codename="" has_cdrom=0
+    os_id="$(awk -F= '/^ID=/{gsub(/"/,"",$2); print tolower($2)}' /etc/os-release 2>/dev/null | head -n1 || true)"
+    os_codename="$(awk -F= '/^VERSION_CODENAME=/{gsub(/"/,"",$2); print tolower($2)}' /etc/os-release 2>/dev/null | head -n1 || true)"
+    ubuntu_codename="$(awk -F= '/^UBUNTU_CODENAME=/{gsub(/"/,"",$2); print tolower($2)}' /etc/os-release 2>/dev/null | head -n1 || true)"
+    grep -qE '^[[:space:]]*deb[[:space:]]+cdrom:' /etc/apt/sources.list 2>/dev/null && has_cdrom=1
+
+    if [[ "$os_id" == "debian" && -n "$os_codename" ]]; then
+      local comps="main contrib non-free non-free-firmware"
+      [[ "$os_codename" == "bullseye" || "$os_codename" == "buster" ]] && comps="main contrib non-free"
+      local missing_repos=() missing_desc=()
+      if ! printf '%s\n' "$active_sources" | grep -qE "deb\.debian\.org/debian[[:space:]]+${os_codename}[[:space:]]"; then
+        missing_repos+=("deb https://deb.debian.org/debian ${os_codename} ${comps}")
+        missing_desc+=("${os_codename}")
+      fi
+      if ! printf '%s\n' "$active_sources" | grep -qE "${os_codename}-updates"; then
+        missing_repos+=("deb https://deb.debian.org/debian ${os_codename}-updates ${comps}")
+        missing_desc+=("${os_codename}-updates")
+      fi
+      if ! printf '%s\n' "$active_sources" | grep -qE "(security\.debian\.org|debian-security).*${os_codename}-security"; then
+        missing_repos+=("deb https://security.debian.org/debian-security ${os_codename}-security ${comps}")
+        missing_desc+=("${os_codename}-security")
+      fi
+      if (( ${#missing_repos[@]} > 0 || has_cdrom == 1 )); then
+        finding HIGH "Missing official Debian ${os_codename} APT repo(s): ${missing_desc[*]:-cdrom active}"
+        if ask_yes_no "Repair /etc/apt/sources.list with official Debian ${os_codename} main/updates/security repos?"; then
+          backup_file /etc/apt/sources.list
+          if [[ $has_cdrom -eq 1 ]]; then
+            sed -i -E 's|^[[:space:]]*(deb[[:space:]]+cdrom:.*)|# DISABLED-BY-CCP: \1|' /etc/apt/sources.list
+          fi
+          local rline
+          for rline in "${missing_repos[@]}"; do
+            printf '%s\n' "$rline" >> /etc/apt/sources.list
+          done
+          APT_UPDATED=0
+          finding FIXED "Repaired /etc/apt/sources.list with official Debian ${os_codename} repos."
+        fi
+      fi
+    elif [[ "$os_id" == "ubuntu" || "$os_id" == "linuxmint" ]]; then
+      local ucode="${ubuntu_codename:-$os_codename}"
+      if [[ -n "$ucode" ]]; then
+        local u_missing=() u_desc=()
+        if ! printf '%s\n' "$active_sources" | grep -qE "${ucode}-updates"; then
+          u_missing+=("deb http://archive.ubuntu.com/ubuntu ${ucode}-updates main restricted universe multiverse")
+          u_desc+=("${ucode}-updates")
+        fi
+        if ! printf '%s\n' "$active_sources" | grep -qE "${ucode}-security"; then
+          u_missing+=("deb http://security.ubuntu.com/ubuntu ${ucode}-security main restricted universe multiverse")
+          u_desc+=("${ucode}-security")
+        fi
+        if (( ${#u_missing[@]} > 0 || has_cdrom == 1 )); then
+          finding HIGH "Missing official Ubuntu ${ucode} APT repo(s): ${u_desc[*]:-cdrom active}"
+          if ask_yes_no "Add missing official Ubuntu ${ucode} updates/security repos to /etc/apt/sources.list?"; then
+            backup_file /etc/apt/sources.list
+            if [[ $has_cdrom -eq 1 ]]; then
+              sed -i -E 's|^[[:space:]]*(deb[[:space:]]+cdrom:.*)|# DISABLED-BY-CCP: \1|' /etc/apt/sources.list
+            fi
+            local rline
+            for rline in "${u_missing[@]}"; do
+              printf '%s\n' "$rline" >> /etc/apt/sources.list
+            done
+            APT_UPDATED=0
+            finding FIXED "Added missing official Ubuntu ${ucode} repos to /etc/apt/sources.list."
+          fi
+        fi
+      fi
+    fi
   fi
 
   # 2. Comment out AllowUnauthenticated / AllowInsecureRepositories in apt.conf*
