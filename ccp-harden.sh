@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -75,6 +75,33 @@ export LC_ALL=C
 # CyberPatriot scoring engine protection patterns (never kill/disable/delete)
 SCORING_REGEX='(CyberPatriot|cyberpatriot|ccs|ccsclient|CCSClient|ScoreReport|aeacus|scoring)'
 PROTECTED_PKG_RE='^(ubuntu-desktop|ubuntu-minimal|ubuntu-standard|mint-meta-|cinnamon|mate-desktop-environment|gnome-shell|gnome-core|gnome-session|xorg|xserver-xorg|linux-image|linux-generic|systemd|sudo|apt|dpkg|network-manager|openssh-server|gdm3|lightdm|coreutils|bash|libc6|python3|dbus|udev|login|passwd)'
+
+# Built-in prohibited software database (auto-scanned in startup preview & Section 10)
+RE_PROHIB_HACKING='^(hydra|hydra-gtk|thc-hydra|john|john-data|nmap|zenmap|wireshark|wireshark-qt|wireshark-gtk|wireshark-common|tshark|ophcrack|ophcrack-cli|aircrack-ng|airgeddon|nikto|sqlmap|metasploit-framework|armitage|medusa|hashcat|ncrack|crunch|fcrackzip|pdfcrack|rarcrack|reaver|bully|wifite|bettercap|responder|yersinia|netsniff-ng|masscan|zmap|hping3|crackmapexec|enum4linux|smbmap|nbtscan|gobuster|dirb|dirbuster|wfuzz|ffuf|beef-xss|set|social-engineer-toolkit|maltego|recon-ng|theharvester|weevely|chntpw|samdump2|bloodhound|python3-impacket|impacket-scripts|netcat|netcat-traditional|ncat|cryptcat|cewl|macchanger|proxychains|proxychains4|mitmproxy|sslstrip|driftnet|thc-ipv6|burpsuite|zaproxy|kismet|kismet-plugins|ettercap-common|ettercap-graphical|ettercap-text-only|dsniff|pixiewps|mdk3|mdk4|cowpatty|asleap|fern-wifi-cracker|sipcrack|patator|brutespray|dnsenum|dnsrecon|fierce|wpscan|joomscan|commix|routersploit|exploitdb|veil|shellter|backdoor-factory|nishang|powersploit|mimikatz|lazagne|slowhttptest|siege|t50|yara|rsh-client|rsh-server|telnetd|talk|talkd)$'
+RE_PROHIB_GAMES='^(aisleriot|sol|gnome-mahjongg|gnome-mines|gnome-sudoku|gnome-chess|gnome-robots|gnome-tetravex|gnome-nibbles|gnome-klotski|gnome-taquin|gnome-games|gnome-2048|four-in-a-row|five-or-more|hitori|iagno|lightsoff|quadrapassel|swell-foop|tali|sgt-puzzles|freeciv|freeciv-server|freeciv-client-gtk3|freeciv-client-gtk4|minetest|minetest-server|luanti|supertux|supertuxkart|0ad|wesnoth|wesnoth-core|openttd|frozen-bubble|pingus|neverball|neverputt|extremetuxracer|xonotic|armagetronad|chromium-bsu|freedoom|prboom-plus|openarena|nethack-console|nethack-x11|bsdgames|pacman4console|ninvaders|moon-buggy|steam|steam-installer|steam-launcher|lutris|playonlinux|mahjongg|kpat|ksudoku|kmines|kmahjongg|knights|kdegames|pychess|gnuchess|xboard|tuxpaint|tuxmath|tuxtype|warzone2100|alien-arena|assaultcube|teeworlds|hedgewars|scummvm|dosbox|mame|retroarch|snes9x-gtk|fceux|mupen64plus-ui-console|dolphin-emu|pcsx2|openra|redeclipse|sauerbraten|gbrainy|kobodeluxe|xmoto|mines|solitaire|kapman|katomic|kblackbox|kblocks|kbounce|kbreakout|kdiamond|kfourinline|kgoldrunner|kigo|killbots|kiriki|kjumpingcube|klickety|klines|knetwalk|kolf|kollision|konquest|kreversi|kshisen|ksirk|ksnakeduel|kspaceduel|ksquares|ktuberling|kubrick|lskat|palapeli|picmi|granatier|bovo|bomber)$'
+RE_PROHIB_P2P='^(transmission|transmission-gtk|transmission-qt|transmission-cli|transmission-common|transmission-daemon|deluge|deluged|deluge-gtk|deluge-web|qbittorrent|qbittorrent-nox|vuze|azureus|ktorrent|frostwire|rtorrent|amule|amule-daemon|nicotine|eiskaltdcpp|eiskaltdcpp-gtk|eiskaltdcpp-qt|gtk-gnutella|bittornado|tixati|fragments|biglybt)$'
+RE_PROHIB_REMOTE='^(teamviewer|anydesk|rustdesk|x11vnc|tightvncserver|tigervnc-standalone-server|tigervnc-scraping-server|vino|xrdp|realvnc-vnc-server|nomachine|remmina-plugin-vnc)$'
+RE_PROHIB_REVIEW='^(tcpdump|netcat-openbsd|socat|telnet|ftp|tnftp|tor|torbrowser-launcher|aria2|hexchat|irssi|weechat|pidgin|remmina|nfs-common|smbclient|rdesktop|freerdp2-x11|ophcrack-data)$'
+RE_SEC_GAMES='(^|/)games$'
+RE_GAME_SKIP='^(lib|fonts-)'
+
+detect_prohibited_apt_preview() {
+  local hits="" st sec pkg
+  while IFS=$'\t' read -r st sec pkg; do
+    [[ "$st" == "install ok installed" && -n "$pkg" ]] || continue
+    [[ "$pkg" =~ $SCORING_REGEX ]] && continue
+    is_critical_service "$pkg" && continue
+    if in_list "$pkg" "$PROHIBITED_SOFTWARE" \
+       || [[ "$pkg" =~ $RE_PROHIB_HACKING ]] \
+       || [[ "$pkg" =~ $RE_PROHIB_GAMES ]] \
+       || ([[ "$sec" =~ $RE_SEC_GAMES ]] && [[ ! "$pkg" =~ $RE_GAME_SKIP ]]) \
+       || [[ "$pkg" =~ $RE_PROHIB_P2P ]] \
+       || [[ "$pkg" =~ $RE_PROHIB_REMOTE ]]; then
+      hits+=" $pkg"
+    fi
+  done < <(dpkg-query -W -f='${Status}\t${Section}\t${Package}\n' 2>/dev/null || true)
+  printf '%s' "$hits" | xargs 2>/dev/null || true
+}
 
 # Unified service catalog: "keywords|packages|units_incl_sockets|ufw_ports|tier"
 # tiers: bad (legacy insecure) | careful (e.g. ssh) | situational | desktop
@@ -1009,35 +1036,39 @@ discover_readme() {
 
 confirm_scenario_inputs() {
   banner "Scenario README Configuration"
-  local edit_lists=0
+  local edit_lists=0 auto_prohib=""
+  auto_prohib="$(detect_prohibited_apt_preview || true)"
   if [[ $README_LOADED -eq 1 ]]; then
-    echo "  Authorized Admins:   ${AUTHORIZED_ADMINS:-<none>}"
-    echo "  Authorized Users:    ${AUTHORIZED_USERS:-<none>}"
-    echo "  Critical Services:   ${CRITICAL_SERVICES:-<none>}"
-    echo "  Prohibited Software: ${PROHIBITED_SOFTWARE:-<none>}"
-    echo "  Current Admin (safe): ${CURRENT_ADMIN:-root}"
+    echo "  Authorized Admins:      ${AUTHORIZED_ADMINS:-<none>}"
+    echo "  Authorized Users:       ${AUTHORIZED_USERS:-<none>}"
+    echo "  Critical Services:      ${CRITICAL_SERVICES:-<none>}"
+    echo "  Auto-Detected Bad Apps: ${auto_prohib:-<none found yet>} (built-in hacking/games/P2P/remote DB + Section:games)"
+    echo "  Extra README Prohibit:  ${PROHIBITED_SOFTWARE:-<none>}"
+    echo "  Current Admin (safe):   ${CURRENT_ADMIN:-root}"
     echo ""
     if [[ $ASSUME_YES -eq 0 && "$MODE" != "audit" ]]; then
       local ok=""
-      read -r -p "Do these lists match your README? [Y/n]: " ok || true
+      read -r -p "Do these lists match your README? [Y/n]: " ok </dev/tty || true
       if [[ "$ok" =~ ^[Nn] ]]; then
         edit_lists=1
       fi
     fi
   elif [[ "$MODE" != "audit" ]]; then
+    echo "  Auto-Detected Bad Apps: ${auto_prohib:-<none found yet>} (built-in hacking/games/P2P/remote DB + Section:games)"
+    echo ""
     edit_lists=1
   fi
 
   if [[ $edit_lists -eq 1 ]]; then
     local inp=""
     echo "Enter your README details (space-separated; press Enter to keep current value):"
-    read -r -p "  Authorized Admins [${AUTHORIZED_ADMINS:-$CURRENT_ADMIN}]: " inp || true
+    read -r -p "  Authorized Admins [${AUTHORIZED_ADMINS:-$CURRENT_ADMIN}]: " inp </dev/tty || true
     [[ -n "$inp" ]] && AUTHORIZED_ADMINS="$inp"
-    read -r -p "  Authorized Standard Users [${AUTHORIZED_USERS:-none}]: " inp || true
+    read -r -p "  Authorized Standard Users [${AUTHORIZED_USERS:-none}]: " inp </dev/tty || true
     [[ -n "$inp" ]] && AUTHORIZED_USERS="$inp"
-    read -r -p "  Critical Services [${CRITICAL_SERVICES:-none}]: " inp || true
+    read -r -p "  Critical Services [${CRITICAL_SERVICES:-none}]: " inp </dev/tty || true
     [[ -n "$inp" ]] && CRITICAL_SERVICES="$inp"
-    read -r -p "  Prohibited Software [${PROHIBITED_SOFTWARE:-none}]: " inp || true
+    read -r -p "  Extra Prohibited Software (optional — built-in DB already auto-scans) [${PROHIBITED_SOFTWARE:-none}]: " inp </dev/tty || true
     [[ -n "$inp" ]] && PROHIBITED_SOFTWARE="$inp"
 
     [[ "${AUTHORIZED_USERS,,}" == "none" ]] && AUTHORIZED_USERS=""
@@ -2354,37 +2385,72 @@ sec_kernel() {
 # SECTION 10: Prohibited Software (APT, Snap, Flatpak & Loose Binaries)
 # -----------------------------------------------------------------------------
 sec_software() {
-  banner "10. Prohibited Software (APT, Snap, Flatpak & Loose Tools)"
+  banner "10. Prohibited Software (Auto DB + Section:games + Snap/Flatpak/Loose)"
 
-  local re_hacking='^(hydra|hydra-gtk|thc-hydra|john|john-data|nmap|zenmap|wireshark|wireshark-qt|wireshark-gtk|wireshark-common|tshark|ophcrack|ophcrack-cli|aircrack-ng|airgeddon|nikto|sqlmap|metasploit-framework|armitage|medusa|hashcat|ncrack|crunch|fcrackzip|pdfcrack|rarcrack|reaver|bully|wifite|bettercap|responder|yersinia|netsniff-ng|masscan|zmap|hping3|crackmapexec|enum4linux|smbmap|nbtscan|gobuster|dirb|dirbuster|wfuzz|ffuf|beef-xss|set|social-engineer-toolkit|maltego|recon-ng|theharvester|weevely|chntpw|samdump2|bloodhound|python3-impacket|impacket-scripts|netcat|netcat-traditional|ncat|cryptcat|cewl|macchanger|proxychains|proxychains4|mitmproxy|sslstrip|driftnet|thc-ipv6|burpsuite|zaproxy|kismet|kismet-plugins|ettercap-common|ettercap-graphical|ettercap-text-only|dsniff|pixiewps|mdk3|mdk4|cowpatty|asleap|fern-wifi-cracker|sipcrack|patator|brutespray|dnsenum|dnsrecon|fierce|wpscan|joomscan|commix|routersploit|exploitdb|veil|shellter|backdoor-factory|nishang|powersploit|mimikatz|lazagne|rsh-client|rsh-server|telnetd|talk|talkd)$'
-  local re_games='^(aisleriot|gnome-mahjongg|gnome-mines|gnome-sudoku|gnome-chess|gnome-robots|gnome-tetravex|gnome-nibbles|gnome-klotski|gnome-taquin|gnome-games|gnome-2048|four-in-a-row|five-or-more|hitori|iagno|lightsoff|quadrapassel|swell-foop|tali|sgt-puzzles|freeciv|freeciv-server|freeciv-client-gtk3|freeciv-client-gtk4|minetest|minetest-server|luanti|supertux|supertuxkart|0ad|wesnoth|wesnoth-core|openttd|frozen-bubble|pingus|neverball|neverputt|extremetuxracer|xonotic|armagetronad|chromium-bsu|freedoom|prboom-plus|openarena|nethack-console|nethack-x11|bsdgames|pacman4console|ninvaders|moon-buggy|steam|steam-installer|steam-launcher|lutris|playonlinux|mahjongg|kpat|ksudoku|kmines|kmahjongg|knights|pychess|gnuchess|xboard|tuxpaint|warzone2100|alien-arena|assaultcube|teeworlds|hedgewars|scummvm|dosbox|mame|retroarch|snes9x-gtk|fceux|mupen64plus-ui-console|dolphin-emu|pcsx2|openra|redeclipse|sauerbraten|tuxmath|gbrainy|kobodeluxe|xmoto|mines|solitaire)$'
-  local re_p2p='^(transmission|transmission-gtk|transmission-qt|transmission-cli|transmission-common|transmission-daemon|deluge|deluged|deluge-gtk|deluge-web|qbittorrent|qbittorrent-nox|vuze|ktorrent|frostwire|rtorrent|amule|amule-daemon|nicotine|gtk-gnutella|bittornado|tixati|fragments|biglybt)$'
-  local re_remote='^(teamviewer|anydesk|rustdesk|x11vnc|tightvncserver|tigervnc-standalone-server|tigervnc-scraping-server|vino|xrdp|realvnc-vnc-server|nomachine)$'
-  local re_review='^(tcpdump|netcat-openbsd|socat|telnet|ftp|tnftp|tor|torbrowser-launcher|aria2|hexchat|irssi|weechat|pidgin|remmina|nfs-common|smbclient|rdesktop|freerdp2-x11|ophcrack-data)$'
-
-  local found=() review=() pkg
-  while IFS= read -r pkg; do
-    [[ -z "$pkg" || "$pkg" =~ $SCORING_REGEX ]] && continue
+  local found_hacking=() found_games=() found_p2p=() found_remote=() found_readme=() review=()
+  local st sec pkg
+  while IFS=$'\t' read -r st sec pkg; do
+    [[ "$st" == "install ok installed" && -n "$pkg" ]] || continue
+    [[ "$pkg" =~ $SCORING_REGEX ]] && continue
     if is_critical_service "$pkg"; then
       finding INFO "Skipping '$pkg' because it matches Critical Services."
       continue
     fi
-    if in_list "$pkg" "$PROHIBITED_SOFTWARE" || [[ "$pkg" =~ $re_hacking || "$pkg" =~ $re_games || "$pkg" =~ $re_p2p || "$pkg" =~ $re_remote ]]; then
-      found+=("$pkg")
-      finding HIGH "Prohibited APT package installed: $pkg"
-    elif [[ "$pkg" =~ $re_review ]]; then
+    if [[ "$pkg" =~ $RE_PROHIB_HACKING ]]; then
+      found_hacking+=("$pkg")
+      finding HIGH "[Hacking Tool] Prohibited APT package installed: $pkg"
+    elif [[ "$pkg" =~ $RE_PROHIB_GAMES ]] || ([[ "$sec" =~ $RE_SEC_GAMES ]] && [[ ! "$pkg" =~ $RE_GAME_SKIP ]]); then
+      found_games+=("$pkg")
+      finding HIGH "[Game] Prohibited APT package installed: $pkg"
+    elif [[ "$pkg" =~ $RE_PROHIB_P2P ]]; then
+      found_p2p+=("$pkg")
+      finding HIGH "[P2P/Torrent] Prohibited APT package installed: $pkg"
+    elif [[ "$pkg" =~ $RE_PROHIB_REMOTE ]]; then
+      found_remote+=("$pkg")
+      finding HIGH "[Remote Access] Prohibited APT package installed: $pkg"
+    elif in_list "$pkg" "$PROHIBITED_SOFTWARE"; then
+      found_readme+=("$pkg")
+      finding HIGH "[README] Prohibited APT package installed: $pkg"
+    elif [[ "$pkg" =~ $RE_PROHIB_REVIEW ]]; then
       review+=("$pkg")
-      finding WARN "Review-tier package installed (may be preinstalled/legitimate): $pkg"
+      finding WARN "[Review] Package installed (may be preinstalled/legitimate): $pkg"
     fi
-  done < <(dpkg-query -W -f='${Status} ${Package}\n' 2>/dev/null | awk '$1=="install" && $2=="ok" && $3=="installed" {print $4}' || true)
+  done < <(dpkg-query -W -f='${Status}\t${Section}\t${Package}\n' 2>/dev/null || true)
 
-  if (( ${#found[@]} > 0 )); then
-    echo "  Matched packages: ${found[*]}"
-    if ask_yes_no "Safely purge ${#found[@]} listed package(s) (with apt-get -s protection check)?" destructive; then
-      remove_packages "${found[@]}"
-    fi
-  else
+  local total_hits=$(( ${#found_hacking[@]} + ${#found_games[@]} + ${#found_p2p[@]} + ${#found_remote[@]} + ${#found_readme[@]} ))
+  if (( total_hits == 0 )); then
     finding INFO "No known prohibited APT packages installed."
+  else
+    if (( ${#found_hacking[@]} > 0 )); then
+      echo "  [Hacking Tools] (${#found_hacking[@]}): ${found_hacking[*]}"
+      if ask_yes_no "Safely purge Hacking Tools (${#found_hacking[@]} pkg(s))?" destructive; then
+        remove_packages "${found_hacking[@]}"
+      fi
+    fi
+    if (( ${#found_games[@]} > 0 )); then
+      echo "  [Games] (${#found_games[@]}): ${found_games[*]}"
+      if ask_yes_no "Safely purge Games (${#found_games[@]} pkg(s))?" destructive; then
+        remove_packages "${found_games[@]}"
+      fi
+    fi
+    if (( ${#found_p2p[@]} > 0 )); then
+      echo "  [P2P/Torrent] (${#found_p2p[@]}): ${found_p2p[*]}"
+      if ask_yes_no "Safely purge P2P/Torrent clients (${#found_p2p[@]} pkg(s))?" destructive; then
+        remove_packages "${found_p2p[@]}"
+      fi
+    fi
+    if (( ${#found_remote[@]} > 0 )); then
+      echo "  [Remote Access] (${#found_remote[@]}): ${found_remote[*]}"
+      if ask_yes_no "Safely purge Remote Access tools (${#found_remote[@]} pkg(s))?" destructive; then
+        remove_packages "${found_remote[@]}"
+      fi
+    fi
+    if (( ${#found_readme[@]} > 0 )); then
+      echo "  [README Extra] (${#found_readme[@]}): ${found_readme[*]}"
+      if ask_yes_no "Safely purge extra README prohibited packages (${#found_readme[@]} pkg(s))?" destructive; then
+        remove_packages "${found_readme[@]}"
+      fi
+    fi
   fi
 
   # Snap check
@@ -2392,7 +2458,7 @@ sec_software() {
     local sname
     while IFS= read -r sname; do
       [[ -z "$sname" ]] && continue
-      if [[ "$sname" =~ $re_hacking || "$sname" =~ $re_games || "$sname" =~ $re_p2p || "$sname" =~ $re_remote ]]; then
+      if [[ "$sname" =~ $RE_PROHIB_HACKING || "$sname" =~ $RE_PROHIB_GAMES || "$sname" =~ $RE_PROHIB_P2P || "$sname" =~ $RE_PROHIB_REMOTE ]]; then
         finding HIGH "Prohibited Snap installed: $sname"
         if ask_yes_no "Remove Snap '$sname' (snap remove --purge)?" destructive; then
           snap remove --purge "$sname" >/dev/null 2>&1 && finding FIXED "Removed Snap $sname."
@@ -2415,11 +2481,15 @@ sec_software() {
     done < <(flatpak list --app --columns=application 2>/dev/null || true)
   fi
 
-  # Hand-copied / non-packaged hacking tool binaries
+  # Hand-copied / non-packaged hacking tool binaries (with interactive removal)
   local loose
   while IFS= read -r loose; do
     [[ -z "$loose" || "$loose" =~ $SCORING_REGEX ]] && continue
     finding CRITICAL "Suspicious loose/non-packaged file: $loose"
+    if ask_yes_no "Remove loose suspicious file '$loose' (backed up first)?" destructive; then
+      backup_file "$loose"
+      rm -f -- "$loose" && finding FIXED "Removed loose file $loose."
+    fi
   done < <(find /usr/local/bin /usr/local/sbin /opt /root /home /tmp /var/tmp /srv -xdev -maxdepth 4 -type f \( \
       -iname 'nc' -o -iname 'ncat' -o -iname 'netcat' -o -iname 'nmap' -o -iname 'john' \
       -o -iname 'hydra' -o -iname 'hashcat*' -o -iname 'msfconsole' -o -iname 'msfvenom' \
