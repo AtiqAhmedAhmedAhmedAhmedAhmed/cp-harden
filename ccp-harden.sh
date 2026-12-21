@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.0.1"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -239,7 +239,7 @@ is_critical_service() {
       openssh|ssh|sshd)        [[ "$svc" =~ ^(ssh|sshd|openssh)$ ]] && return 0 ;;
       apache|apache2|http|web) [[ "$svc" =~ ^(apache2|httpd)$ ]] && return 0 ;;
       nginx)                   [[ "$svc" == "nginx" ]] && return 0 ;;
-      ftp|vsftpd)              [[ "$svc" =~ ^(vsftpd|ftp)$ ]] && return 0 ;;
+      ftp|vsftpd)              [[ "$svc" =~ ^(vsftpd|proftpd|pure-ftpd|ftp)$ ]] && return 0 ;;
       proftpd)                 [[ "$svc" =~ ^(proftpd|ftp)$ ]] && return 0 ;;
       samba|smb|smbd)          [[ "$svc" =~ ^(smbd|nmbd|samba)$ ]] && return 0 ;;
       mysql|mariadb)           [[ "$svc" =~ ^(mysql|mariadb)$ ]] && return 0 ;;
@@ -260,68 +260,430 @@ parse_readme_file() {
   local file="$1"
   [[ -r "$file" ]] || return 1
 
-  # Convert HTML to plain lines using awk/sed (no external deps)
-  local txt="$WORK_DIR/readme-parsed-$RUN_ID.txt"
-  sed -E 's/<(br|\/p|\/li|\/div|\/h[1-6]|\/tr)[^>]*>/\n/gi; s/<[^>]+>/ /g; s/&nbsp;/ /gi; s/&amp;/\&/gi' "$file" \
-    | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' > "$txt"
-
-  local section="" line token
   local admins="" users="" services="" prohib=""
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    local low="${line,,}"
-    if [[ "$low" =~ authorized[[:space:]]+administrators? ]]; then
-      section="admins"
-      local after="${line#*:}"
-      [[ "$after" != "$line" && -n "${after// /}" ]] && admins+=" $after"
-      continue
-    elif [[ "$low" =~ authorized[[:space:]]+users? ]]; then
-      section="users"
-      local after="${line#*:}"
-      [[ "$after" != "$line" && -n "${after// /}" ]] && users+=" $after"
-      continue
-    elif [[ "$low" =~ critical[[:space:]]+services? ]]; then
-      section="services"
-      local after="${line#*:}"
-      [[ "$after" != "$line" && -n "${after// /}" ]] && services+=" $after"
-      continue
-    elif [[ "$low" =~ prohibited[[:space:]]+(software|packages|programs) ]]; then
-      section="prohib"
-      local after="${line#*:}"
-      [[ "$after" != "$line" && -n "${after// /}" ]] && prohib+=" $after"
-      continue
-    elif [[ "$low" =~ ^(competition|scenario|guidelines|forensics|notes|password|warning) ]]; then
-      section=""
-      continue
-    fi
 
-    # Extract first username/service token cleanly
-    case "$section" in
-      admins)
-        # Skip descriptive lines like "(you)" or password lines
-        token="$(printf '%s\n' "$line" | awk '{print $1}' | tr -d ':,;*•-')"
-        [[ "$token" =~ ^[a-zA-Z_][a-zA-Z0-9._-]{1,31}$ && "${token,,}" != "none" && "${token,,}" != "password" ]] && admins+=" $token"
-        ;;
-      users)
-        token="$(printf '%s\n' "$line" | awk '{print $1}' | tr -d ':,;*•-')"
-        [[ "$token" =~ ^[a-zA-Z_][a-zA-Z0-9._-]{1,31}$ && "${token,,}" != "none" ]] && users+=" $token"
-        ;;
-      services)
-        token="$(printf '%s\n' "$line" | awk '{print $1}' | tr -d ':,;*•-')"
-        [[ "$token" =~ ^[a-zA-Z0-9._-]{2,32}$ && "${token,,}" != "none" ]] && services+=" $token"
-        ;;
-      prohib)
-        prohib+=" $line"
-        ;;
-    esac
-  done < "$txt"
+  if command -v python3 >/dev/null 2>&1; then
+    local parsed=""
+    if parsed="$(python3 - "$file" <<'PYEOF'
+import re
+import sys
+from html.parser import HTMLParser
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8", errors="replace") as f:
+    raw = f.read()
+
+SKIP_TAGS = {"script", "style", "noscript", "template"}
+HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+END_BLOCK_TAGS = {"pre", "ul", "ol", "table"}
+BLOCK_TAGS = {
+    "br", "p", "div", "li", "tr", "pre", "ul", "ol",
+    "table", "blockquote", "section", "article", "header", "footer",
+}
+
+STOPWORDS = {
+    "none", "password", "passwords", "administrator", "administrators",
+    "user", "users", "copyright", "reminders", "javascript", "answer", "var",
+}
+
+USER_RE = re.compile(r"^([a-zA-Z_][a-zA-Z0-9._-]{0,31})(?:\s+\([^)]{1,30}\))?$")
+ADMIN_HDR_RE = re.compile(r"^authorized\s+administrators?(?:\s*:\s*(.*))?$", re.I)
+USER_HDR_RE = re.compile(r"^authorized\s+users?(?:\s*:\s*(.*))?$", re.I)
+SVC_HDR_RE = re.compile(r"^critical\s+services?(?:\s*:\s*(.*))?$", re.I)
+PROHIB_HDR_RE = re.compile(r"^prohibited\s+(?:software|packages|programs)(?:\s*:\s*(.*))?$", re.I)
+OTHER_HDR_RE = re.compile(
+    r"^(competition\s+guidelines|scenario|forensics|reminders|notes|warning|disclaimer|copyright)\b",
+    re.I,
+)
+PW_LINE_RE = re.compile(r"^password\s*:", re.I)
+BULLET_RE = re.compile(r"^[*\u2022\-]+\s+")
+SVC_TOKEN_RE = re.compile(r"^[a-zA-Z0-9._-]{2,32}$")
+
+
+class ReadmeParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.skip_depth = 0
+        self.in_heading = False
+        self.heading_buf = []
+        self.line_buf = []
+        self.events = []
+
+    def _flush_line(self):
+        text = "".join(self.line_buf).strip()
+        self.line_buf = []
+        if text:
+            self.events.append(("LINE", text))
+
+    def _flush_heading(self):
+        text = "".join(self.heading_buf).strip()
+        self.heading_buf = []
+        if text:
+            self.events.append(("HEADING", text))
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in SKIP_TAGS:
+            self._flush_line()
+            self.skip_depth += 1
+            return
+        if self.skip_depth:
+            return
+        if t in HEADING_TAGS:
+            self._flush_line()
+            self.in_heading = True
+            self.heading_buf = []
+        elif t in BLOCK_TAGS:
+            self._flush_line()
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in SKIP_TAGS:
+            if self.skip_depth:
+                self.skip_depth -= 1
+            return
+        if self.skip_depth:
+            return
+        if t in HEADING_TAGS:
+            self._flush_heading()
+            self.in_heading = False
+        elif t in END_BLOCK_TAGS:
+            self._flush_line()
+            self.events.append(("END_BLOCK", ""))
+        elif t in BLOCK_TAGS:
+            self._flush_line()
+
+    def handle_data(self, data):
+        if self.skip_depth:
+            return
+        if self.in_heading:
+            self.heading_buf.append(data)
+            return
+        parts = data.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        for i, part in enumerate(parts):
+            if i > 0:
+                self._flush_line()
+            self.line_buf.append(part)
+
+    def close(self):
+        super().close()
+        if self.in_heading:
+            self._flush_heading()
+            self.in_heading = False
+        self._flush_line()
+
+
+def extract_users(text, inline=False):
+    if "," in text and not text.endswith((".", "!", "?")):
+        raw_items = [x for x in (p.strip() for p in text.split(",")) if x]
+        if not inline and not all(USER_RE.match(BULLET_RE.sub("", x).strip()) for x in raw_items):
+            return []
+        items = raw_items
+    else:
+        items = [text]
+    out = []
+    for item in items:
+        s = BULLET_RE.sub("", item.strip()).strip()
+        if not s or s.lower() in ("none", "(none)"):
+            continue
+        m = USER_RE.match(s)
+        if m:
+            tok = m.group(1)
+            if tok.lower() not in STOPWORDS:
+                out.append(tok)
+    return out
+
+
+def extract_services(text, inline=False):
+    out = []
+    items = text.split(",") if (inline and "," in text) else [text]
+    for item in items:
+        s = BULLET_RE.sub("", item.strip()).strip()
+        if not s or s.lower() in ("none", "(none)"):
+            continue
+        if s.endswith((".", "!", "?")):
+            continue
+        words = s.split()
+        if len(words) > 4:
+            continue
+        tok = words[0].strip(":,;*-\u2022()")
+        if tok.lower() != "none" and SVC_TOKEN_RE.match(tok):
+            out.append(tok)
+    return out
+
+
+def extract_prohib(text, inline=False):
+    out = []
+    items = text.split(",") if (inline and "," in text) else [text]
+    for item in items:
+        s = BULLET_RE.sub("", item.strip()).strip()
+        if not s or s.lower() in ("none", "(none)"):
+            continue
+        if s.endswith((".", "!", "?")):
+            continue
+        words = s.split()
+        if len(words) > 4:
+            continue
+        for tok in words:
+            clean = tok.strip(":,;*-\u2022()")
+            if clean and clean.lower() not in STOPWORDS:
+                out.append(clean)
+    return out
+
+
+def dedupe(seq):
+    seen = set()
+    res = []
+    for x in seq:
+        k = x.lower()
+        if k not in seen:
+            seen.add(k)
+            res.append(x)
+    return res
+
+
+parser = ReadmeParser()
+parser.feed(raw)
+parser.close()
+
+section = ""
+admins = []
+users = []
+services = []
+prohib = []
+
+for kind, text in parser.events:
+    text = re.sub(r"[ \t]+", " ", text.replace("\xa0", " ")).strip()
+    if kind == "END_BLOCK":
+        section = ""
+        continue
+    if not text:
+        continue
+
+    m_adm = ADMIN_HDR_RE.match(text)
+    m_usr = USER_HDR_RE.match(text)
+    m_svc = SVC_HDR_RE.match(text)
+    m_prh = PROHIB_HDR_RE.match(text)
+
+    if m_adm:
+        section = "admins"
+        if m_adm.group(1):
+            admins.extend(extract_users(m_adm.group(1), inline=True))
+        continue
+    if m_usr:
+        section = "users"
+        if m_usr.group(1):
+            users.extend(extract_users(m_usr.group(1), inline=True))
+        continue
+    if m_svc:
+        section = "services"
+        if m_svc.group(1):
+            services.extend(extract_services(m_svc.group(1), inline=True))
+        continue
+    if m_prh:
+        section = "prohib"
+        if m_prh.group(1):
+            prohib.extend(extract_prohib(m_prh.group(1), inline=True))
+        continue
+
+    if kind == "HEADING":
+        section = ""
+        continue
+
+    if OTHER_HDR_RE.match(text):
+        section = ""
+        continue
+
+    if section == "admins":
+        if PW_LINE_RE.match(text):
+            continue
+        admins.extend(extract_users(text))
+    elif section == "users":
+        if PW_LINE_RE.match(text):
+            continue
+        users.extend(extract_users(text))
+    elif section == "services":
+        services.extend(extract_services(text))
+    elif section == "prohib":
+        prohib.extend(extract_prohib(text))
+
+admins = dedupe(admins)
+admin_set = {a.lower() for a in admins}
+users = [u for u in dedupe(users) if u.lower() not in admin_set]
+services = dedupe(services)
+prohib = dedupe(prohib)
+
+print("ADMINS=" + " ".join(admins))
+print("USERS=" + " ".join(users))
+print("SERVICES=" + " ".join(services))
+print("PROHIB=" + " ".join(prohib))
+PYEOF
+)"; then
+      local k v
+      while IFS='=' read -r k v; do
+        case "$k" in
+          ADMINS)   admins="$v" ;;
+          USERS)    users="$v" ;;
+          SERVICES) services="$v" ;;
+          PROHIB)   prohib="$v" ;;
+        esac
+      done <<< "$parsed"
+    fi
+  else
+    # Fallback pure awk + Bash parser when python3 is not installed
+    local txt="$WORK_DIR/readme-parsed-$RUN_ID.txt"
+    awk '
+      BEGIN { skip = 0 }
+      {
+        line = $0
+        while (length(line) > 0) {
+          if (skip) {
+            if (match(tolower(line), /<\/(script|style|noscript|template)[^>]*>/)) {
+              line = substr(line, RSTART + RLENGTH)
+              skip = 0
+            } else {
+              line = ""
+            }
+          } else {
+            if (match(tolower(line), /<(script|style|noscript|template)[^>]*>/)) {
+              print substr(line, 1, RSTART - 1)
+              line = substr(line, RSTART + RLENGTH)
+              skip = 1
+            } else {
+              print line
+              line = ""
+            }
+          }
+        }
+      }
+    ' "$file" \
+      | sed -E \
+          -e 's/<[hH][1-6][^>]*>/\n__HEADING__ /g' \
+          -e 's/<\/[hH][1-6][^>]*>/\n/g' \
+          -e 's/<\/(pre|ul|ol|table)[^>]*>/\n__END_BLOCK__\n/gi' \
+          -e 's/<(br|\/p|\/li|\/div|\/tr|p|div|li|tr|pre|ul|ol|table)[^>]*>/\n/gi' \
+          -e 's/<[^>]+>//g' \
+          -e 's/&nbsp;/ /gi; s/&amp;/\&/gi' \
+      | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' > "$txt"
+
+    local section="" line is_hdr="" low="" after="" item="" tok=""
+    local stopwords=" none password passwords administrator administrators user users copyright reminders javascript answer var "
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      if [[ "$line" == "__END_BLOCK__" ]]; then
+        section=""
+        continue
+      fi
+      is_hdr=0
+      if [[ "$line" == __HEADING__* ]]; then
+        is_hdr=1
+        line="${line#__HEADING__}"
+        line="$(printf '%s' "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+        [[ -z "$line" ]] && { section=""; continue; }
+      fi
+      low="${line,,}"
+
+      if [[ "$low" =~ ^authorized[[:space:]]+administrators?(:[[:space:]]*(.*))?$ ]]; then
+        section="admins"
+        after="${BASH_REMATCH[2]:-}"
+        if [[ -n "$after" ]]; then
+          IFS=',' read -ra _items <<< "$after"
+          for item in "${_items[@]}"; do
+            item="$(printf '%s' "$item" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
+            if [[ "$item" =~ ^([a-zA-Z_][a-zA-Z0-9._-]{0,31})([[:space:]]+\([^)]{1,30}\))?$ ]]; then
+              tok="${BASH_REMATCH[1]}"
+              [[ "$stopwords" != *" ${tok,,} "* ]] && admins+=" $tok"
+            fi
+          done
+        fi
+        continue
+      elif [[ "$low" =~ ^authorized[[:space:]]+users?(:[[:space:]]*(.*))?$ ]]; then
+        section="users"
+        after="${BASH_REMATCH[2]:-}"
+        if [[ -n "$after" ]]; then
+          IFS=',' read -ra _items <<< "$after"
+          for item in "${_items[@]}"; do
+            item="$(printf '%s' "$item" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
+            if [[ "$item" =~ ^([a-zA-Z_][a-zA-Z0-9._-]{0,31})([[:space:]]+\([^)]{1,30}\))?$ ]]; then
+              tok="${BASH_REMATCH[1]}"
+              [[ "$stopwords" != *" ${tok,,} "* ]] && users+=" $tok"
+            fi
+          done
+        fi
+        continue
+      elif [[ "$low" =~ ^critical[[:space:]]+services?(:[[:space:]]*(.*))?$ ]]; then
+        section="services"
+        after="${BASH_REMATCH[2]:-}"
+        if [[ -n "$after" ]]; then
+          IFS=',' read -ra _items <<< "$after"
+          for item in "${_items[@]}"; do
+            item="$(printf '%s' "$item" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
+            [[ -z "$item" || "${item,,}" == "none" || "${item,,}" == "(none)" || "$item" =~ [.!?]$ ]] && continue
+            tok="$(printf '%s\n' "$item" | awk 'NF<=4 {print $1}' | tr -d ':,;*-•()')"
+            [[ "$tok" =~ ^[a-zA-Z0-9._-]{2,32}$ && "${tok,,}" != "none" ]] && services+=" $tok"
+          done
+        fi
+        continue
+      elif [[ "$low" =~ ^prohibited[[:space:]]+(software|packages|programs)(:[[:space:]]*(.*))?$ ]]; then
+        section="prohib"
+        after="${BASH_REMATCH[3]:-}"
+        [[ -n "$after" ]] && prohib+=" $after"
+        continue
+      elif (( is_hdr == 1 )); then
+        section=""
+        continue
+      elif [[ "$low" =~ ^(competition[[:space:]]+guidelines|scenario|forensics|reminders|notes|warning|disclaimer|copyright)\b ]]; then
+        section=""
+        continue
+      fi
+
+      case "$section" in
+        admins)
+          [[ "$low" =~ ^password[[:space:]]*: ]] && continue
+          item="$(printf '%s' "$line" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
+          if [[ "$item" =~ ^([a-zA-Z_][a-zA-Z0-9._-]{0,31})([[:space:]]+\([^)]{1,30}\))?$ ]]; then
+            tok="${BASH_REMATCH[1]}"
+            [[ "$stopwords" != *" ${tok,,} "* ]] && admins+=" $tok"
+          fi
+          ;;
+        users)
+          [[ "$low" =~ ^password[[:space:]]*: ]] && continue
+          item="$(printf '%s' "$line" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
+          if [[ "$item" =~ ^([a-zA-Z_][a-zA-Z0-9._-]{0,31})([[:space:]]+\([^)]{1,30}\))?$ ]]; then
+            tok="${BASH_REMATCH[1]}"
+            [[ "$stopwords" != *" ${tok,,} "* ]] && users+=" $tok"
+          fi
+          ;;
+        services)
+          item="$(printf '%s' "$line" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
+          [[ -z "$item" || "${item,,}" == "none" || "${item,,}" == "(none)" || "$item" =~ [.!?]$ ]] && continue
+          tok="$(printf '%s\n' "$item" | awk 'NF<=4 {print $1}' | tr -d ':,;*-•()')"
+          [[ "$tok" =~ ^[a-zA-Z0-9._-]{2,32}$ && "${tok,,}" != "none" ]] && services+=" $tok"
+          ;;
+        prohib)
+          item="$(printf '%s' "$line" | sed -E 's/^[[:space:]*•-]+//; s/[[:space:]]+$//')"
+          [[ -z "$item" || "${item,,}" == "none" || "${item,,}" == "(none)" || "$item" =~ [.!?]$ ]] && continue
+          prohib+=" $item"
+          ;;
+      esac
+    done < "$txt"
+
+    # Remove any admins from users list
+    local filtered_users="" u
+    for u in $users; do
+      in_list "$u" "$admins" || filtered_users+=" $u"
+    done
+    users="$filtered_users"
+  fi
 
   AUTHORIZED_ADMINS="$(normalize_list "$admins")"
   AUTHORIZED_USERS="$(normalize_list "$users")"
   CRITICAL_SERVICES="$(normalize_list "$services")"
   PROHIBITED_SOFTWARE="$(normalize_list "$prohib")"
 
-  [[ -n "$AUTHORIZED_ADMINS" ]] && README_LOADED=1
+  if [[ -n "$AUTHORIZED_ADMINS" || -n "$AUTHORIZED_USERS" || -n "$CRITICAL_SERVICES" ]]; then
+    README_LOADED=1
+  fi
 }
 
 fetch_readme_url() {
@@ -416,6 +778,7 @@ discover_readme() {
 
 confirm_scenario_inputs() {
   banner "Scenario README Configuration"
+  local edit_lists=0
   if [[ $README_LOADED -eq 1 ]]; then
     echo "  Authorized Admins:   ${AUTHORIZED_ADMINS:-<none>}"
     echo "  Authorized Users:    ${AUTHORIZED_USERS:-<none>}"
@@ -427,17 +790,29 @@ confirm_scenario_inputs() {
       local ok=""
       read -r -p "Do these lists match your README? [Y/n]: " ok || true
       if [[ "$ok" =~ ^[Nn] ]]; then
-        README_LOADED=0
+        edit_lists=1
       fi
     fi
+  elif [[ "$MODE" != "audit" ]]; then
+    edit_lists=1
   fi
 
-  if [[ $README_LOADED -eq 0 && "$MODE" != "audit" ]]; then
-    echo "Enter your README details (space-separated, leave blank if none):"
-    read -r -p "  Authorized Admins (include $CURRENT_ADMIN): " AUTHORIZED_ADMINS || true
-    read -r -p "  Authorized Standard Users: " AUTHORIZED_USERS || true
-    read -r -p "  Critical Services (e.g., ssh apache2): " CRITICAL_SERVICES || true
-    read -r -p "  Prohibited Software (optional): " PROHIBITED_SOFTWARE || true
+  if [[ $edit_lists -eq 1 ]]; then
+    local inp=""
+    echo "Enter your README details (space-separated; press Enter to keep current value):"
+    read -r -p "  Authorized Admins [${AUTHORIZED_ADMINS:-$CURRENT_ADMIN}]: " inp || true
+    [[ -n "$inp" ]] && AUTHORIZED_ADMINS="$inp"
+    read -r -p "  Authorized Standard Users [${AUTHORIZED_USERS:-none}]: " inp || true
+    [[ -n "$inp" ]] && AUTHORIZED_USERS="$inp"
+    read -r -p "  Critical Services [${CRITICAL_SERVICES:-none}]: " inp || true
+    [[ -n "$inp" ]] && CRITICAL_SERVICES="$inp"
+    read -r -p "  Prohibited Software [${PROHIBITED_SOFTWARE:-none}]: " inp || true
+    [[ -n "$inp" ]] && PROHIBITED_SOFTWARE="$inp"
+
+    [[ "${AUTHORIZED_USERS,,}" == "none" ]] && AUTHORIZED_USERS=""
+    [[ "${CRITICAL_SERVICES,,}" == "none" ]] && CRITICAL_SERVICES=""
+    [[ "${PROHIBITED_SOFTWARE,,}" == "none" ]] && PROHIBITED_SOFTWARE=""
+
     AUTHORIZED_ADMINS="$(normalize_list "$AUTHORIZED_ADMINS")"
     AUTHORIZED_USERS="$(normalize_list "$AUTHORIZED_USERS")"
     CRITICAL_SERVICES="$(normalize_list "$CRITICAL_SERVICES")"
@@ -776,7 +1151,9 @@ sec_firewall() {
         ufw allow 80/tcp >/dev/null 2>&1
         ufw allow 443/tcp >/dev/null 2>&1
       fi
-      is_critical_service vsftpd || is_critical_service proftpd && ufw allow 21/tcp >/dev/null 2>&1
+      if is_critical_service vsftpd || is_critical_service proftpd; then
+        ufw allow 21/tcp >/dev/null 2>&1
+      fi
       is_critical_service smbd && ufw allow samba >/dev/null 2>&1
       is_critical_service bind9 && ufw allow 53 >/dev/null 2>&1
       is_critical_service postfix && ufw allow 25/tcp >/dev/null 2>&1
