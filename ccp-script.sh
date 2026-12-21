@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.5.0"
+SCRIPT_VERSION="2.6.0"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -191,6 +191,7 @@ SERVICE_CATALOG=(
   "rdp xrdp|xrdp|xrdp.service xrdp-sesman.service|3389/tcp|situational"
   "squid proxy|squid|squid.service|3128/tcp|situational"
   "ldap slapd|slapd|slapd.service|389/tcp 636/tcp|situational"
+  "minecraft narniacraft mc||minecraft.service|25565/tcp|situational"
   "memcached|memcached|memcached.service|11211/tcp|situational"
   "redis|redis-server|redis-server.service redis.service|6379/tcp|situational"
   "irc ircd|inspircd ngircd ircd-hybrid|inspircd.service ngircd.service ircd-hybrid.service|6667/tcp|situational"
@@ -468,11 +469,48 @@ password_is_strong() {
   [[ ${#p} -ge 12 && "$p" =~ $re_up && "$p" =~ $re_lo && "$p" =~ $re_num && "$p" =~ $re_sym ]]
 }
 
+check_auth_file_immutable() {
+  command -v lsattr >/dev/null 2>&1 || return 0
+  local af attrs
+  for af in /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/login.defs; do
+    [[ -f "$af" ]] || continue
+    attrs="$(lsattr -d "$af" 2>/dev/null | awk '{print $1}' || true)"
+    if [[ "$attrs" == *i* || "$attrs" == *a* ]]; then
+      finding CRITICAL "Auth file $af has immutable/append-only attribute ($attrs)! Check /etc/crontab for user-spam bots too."
+      if ask_yes_no "Clear immutable/append-only flag on $af (chattr -ia $af)?" destructive; then
+        chattr -ia "$af" 2>/dev/null && finding FIXED "Cleared immutable/append-only flag on $af." || finding WARN "Failed to clear immutable flag on $af."
+      fi
+    fi
+  done
+}
+
 delete_user_keep_home() {
-  local u="$1"
+  local u="$1" uid=""
+  [[ -z "$u" || "$u" == "root" ]] && return 1
+  uid="$(id -u "$u" 2>/dev/null || echo "")"
+  if [[ "$uid" == "0" ]]; then
+    # NEVER run pkill -u on a UID-0 alias: it kills every root process on the host!
+    local f
+    for f in /etc/passwd /etc/shadow /etc/group /etc/gshadow; do
+      [[ -f "$f" ]] || continue
+      if command -v chattr >/dev/null 2>&1; then
+        chattr -ia "$f" 2>/dev/null || true
+      fi
+      backup_file "$f"
+      sed -i "/^${u}:/d" "$f"
+    done
+    local g
+    for g in $(id -nG "$u" 2>/dev/null || true); do
+      [[ "$g" == "root" || "$g" == "$u" ]] && continue
+      gpasswd -d "$u" "$g" >/dev/null 2>&1 || true
+    done
+    ! grep -q "^${u}:" /etc/passwd
+    return $?
+  fi
   pkill -KILL -u "$u" 2>/dev/null || true
   sleep 1
-  userdel "$u" 2>/dev/null || userdel -f "$u" 2>/dev/null
+  userdel "$u" 2>/dev/null || userdel -f "$u" 2>/dev/null || true
+  ! id "$u" >/dev/null 2>&1
 }
 
 remove_packages() {
@@ -590,11 +628,12 @@ STOPWORDS = {
     "user", "users", "copyright", "reminders", "javascript", "answer", "var",
 }
 
-USER_RE = re.compile(r"^([a-zA-Z_][a-zA-Z0-9._-]{0,31})(?:\s+\([^)]{1,30}\))?$")
+USER_RE = re.compile(r"^([a-zA-Z_][a-zA-Z0-9._-]{0,31})(?::\S+)?(?:\s+\([^)]{1,30}\))?$")
 ADMIN_HDR_RE = re.compile(r"^authorized\s+administrators?(?:\s*:\s*(.*))?$", re.I)
 USER_HDR_RE = re.compile(r"^authorized\s+users?(?:\s*:\s*(.*))?$", re.I)
 SVC_HDR_RE = re.compile(r"^critical\s+services?(?:\s*:\s*(.*))?$", re.I)
 PROHIB_HDR_RE = re.compile(r"^prohibited\s+(?:software|packages|programs)(?:\s*:\s*(.*))?$", re.I)
+SUBHDR_KEEP_RE = re.compile(r"(user\s*:\s*password|where\s+applicable|credentials)", re.I)
 OTHER_HDR_RE = re.compile(
     r"^(competition\s+guidelines|scenario|forensics|reminders|notes|warning|disclaimer|copyright)\b",
     re.I,
@@ -625,8 +664,21 @@ GROUP_FIRST_ADD_RE = re.compile(
     r"\b(?:the\s+)?[\"'“”]?([a-zA-Z_][a-zA-Z0-9._-]*)[\"'“”]?\s+group\s+(?:must|should|will)\s+(?:include|contain|have)(?:\s+the\s+users?)?[:\s]+([^.\n;]{1,200})",
     re.I,
 )
-ANON_FTP_RE = re.compile(
-    r"(?:ftp[^\n.]{0,120}(?:only\s+as\s+anonymous|anonymous\s+only|only\s+anonymous)|(?:log\s*(?:in|on)|login|logon)\s+(?:only\s+)?as\s+anonymous|allow\s+users?\s+to\s+log\s*(?:in|on)\s+only\s+as\s+anonymous)",
+GROUP_ADD_COLON_RES = [
+    re.compile(r"\b(?:add|assign|put|place)\s+(?:the\s+)?(?:following\s+)?users?\s+to\s+(?:the\s+)?(?:group\s+)?[\"'“”]?([a-zA-Z_][a-zA-Z0-9._-]*)[\"'“”]?(?:\s+group)?\s*[:\-]\s*([^.\n;]{1,200})", re.I),
+    re.compile(r"^(?:group\s+)?[\"'“”]?([a-zA-Z_][a-zA-Z0-9._-]*)[\"'“”]?(?:\s+group)?\s*:\s*([^.\n;]{1,200})$", re.I),
+]
+GROUP_TAIL_HINT_RE = re.compile(r"\b(?:add|with|for|members?|include|includes|contain|contains|users?)\b", re.I)
+ANON_FTP_CLAUSE_RE = re.compile(
+    r"\b(?:only\s+(?:allow\s+)?(?:as\s+)?anonymous|anonymous[\s-]+only|anonymous\s+(?:users?|access|logins?|logons?)\s+only|(?:log\s*(?:in|on)|login|logon)\s+(?:only\s+)?as\s+anonymous|must\s+(?:use|log\s*(?:in|on)\s+as)\s+anonymous|require\s+anonymous|public\s+anonymous\s+ftp|configure\s+(?:vsftpd|ftp)[^\n.;]{0,60}anonymous)\b",
+    re.I,
+)
+ANON_NEG_PREFIX_RE = re.compile(
+    r"\b(?:no|not|never|disable|disabled|disallow|disallowed|prohibit|prohibited|forbid|forbidden|prevent|without|deny|block|remove|turn\s+off|cannot|can't|don't|do\s+not|must\s+not|should\s+not)\b",
+    re.I,
+)
+ANON_NEG_SUFFIX_RE = re.compile(
+    r"^\s*(?:users?|access|logins?|logons?|ftp)?\s*(?:is|are|must\s+be|should\s+be)?\s*(?:not|never|disabled|disallowed|prohibited|forbidden)\b",
     re.I,
 )
 FTP_ROOT_RE = re.compile(r"(/var/ftp|/srv/ftp[^\s,.;\"']*)", re.I)
@@ -737,7 +789,7 @@ def extract_services(text, inline=False):
         if s.endswith((".", "!", "?")):
             continue
         words = s.split()
-        if len(words) > 4:
+        if len(words) > 8:
             continue
         tok = words[0].strip(":,;*-\u2022()")
         if tok.lower() != "none" and SVC_TOKEN_RE.match(tok):
@@ -786,7 +838,7 @@ services = []
 prohib = []
 custom_groups = []
 group_adds = []
-prose_lines = []
+prose_events = []
 ftp_mode = ""
 ftp_anon_root = ""
 
@@ -794,11 +846,10 @@ for kind, text in parser.events:
     text = re.sub(r"[ \t]+", " ", text.replace("\xa0", " ")).strip()
     if kind == "END_BLOCK":
         section = ""
+        prose_events.append(("END_BLOCK", "", ""))
         continue
     if not text:
         continue
-
-    prose_lines.append(text)
 
     m_adm = ADMIN_HDR_RE.match(text)
     m_usr = USER_HDR_RE.match(text)
@@ -827,12 +878,18 @@ for kind, text in parser.events:
         continue
 
     if kind == "HEADING":
+        if section in ("admins", "users") and SUBHDR_KEEP_RE.search(text):
+            continue
         section = ""
+        prose_events.append(("HEADING", text, ""))
         continue
 
     if OTHER_HDR_RE.match(text):
         section = ""
+        prose_events.append(("HEADING", text, ""))
         continue
+
+    prose_events.append((kind, text, section))
 
     if section == "admins":
         if PW_LINE_RE.match(text):
@@ -853,14 +910,14 @@ users = [u for u in dedupe(users) if u.lower() not in admin_set]
 services = dedupe(services)
 prohib = dedupe(prohib)
 
-# Pass 2: README custom groups, multi-user group additions, and FTP mode
+# Pass 2: README custom groups, multi-user group additions, and negation-safe FTP mode
 known_users = {u.lower(): u for u in admins + users}
 
 
 def parse_user_list(chunk):
     out = []
     for raw_tok in re.split(r"[,;&]+|\band\b|\s+", chunk):
-        tok = raw_tok.strip("\"'“”().: ")
+        tok = raw_tok.strip("\"'“”().:*\u2022- ")
         if not tok:
             continue
         low = tok.lower()
@@ -871,6 +928,16 @@ def parse_user_list(chunk):
             if USER_TOK_RE.match(tok) and low not in GROUP_STOPWORDS:
                 out.append(tok)
     return dedupe(out)
+
+
+def is_pure_user_list(chunk):
+    if not known_users:
+        return False
+    tokens = [t.strip("\"'“”().:*\u2022- ") for t in re.split(r"[,;&]+|\band\b|\s+", chunk)]
+    tokens = [t for t in tokens if t]
+    if not tokens:
+        return False
+    return all(t.lower() in known_users for t in tokens)
 
 
 def resolve_group(raw_grp, last_grp, explicit=False):
@@ -885,9 +952,36 @@ def resolve_group(raw_grp, last_grp, explicit=False):
     return g
 
 
+def clause_is_anon_only(text):
+    for clause in re.split(r"[.;]", text):
+        if "anonymous" not in clause.lower():
+            continue
+        for m in ANON_FTP_CLAUSE_RE.finditer(clause):
+            prefix = clause[max(0, m.start() - 45):m.start()]
+            suffix = clause[m.end():m.end() + 35]
+            if ANON_NEG_PREFIX_RE.search(prefix):
+                continue
+            if ANON_NEG_SUFFIX_RE.search(suffix):
+                continue
+            return True
+    return False
+
+
 last_group = ""
-for text in prose_lines:
+active_group = ""
+for kind, text, in_sec in prose_events:
+    if kind in ("HEADING", "END_BLOCK"):
+        active_group = ""
+        continue
+
+    if not in_sec and active_group and is_pure_user_list(text):
+        for mu in parse_user_list(text):
+            group_adds.append(f"{mu}:{active_group}")
+        continue
+
+    matched_group_on_line = False
     explicit_groups_on_line = set()
+
     for gcre in GROUP_CREATE_RES:
         for mg in gcre.finditer(text):
             grp = resolve_group(mg.group(1), "", explicit=True)
@@ -895,11 +989,18 @@ for text in prose_lines:
                 custom_groups.append(grp)
                 explicit_groups_on_line.add(grp.lower())
                 last_group = grp
+                active_group = grp
+                matched_group_on_line = True
+                tail = re.split(r"[.;]", text[mg.end():], 1)[0]
+                if tail and known_users:
+                    tail_users = parse_user_list(tail)
+                    if tail_users and (GROUP_TAIL_HINT_RE.search(tail) or len(tail_users) >= 2):
+                        for mu in tail_users:
+                            group_adds.append(f"{mu}:{grp}")
 
     for gmre in GROUP_MULTI_ADD_RES:
         for mg in gmre.finditer(text):
             u_chunk, raw_g = mg.group(1), mg.group(2)
-            # Handle "add users ... to the group marketing" where regex captured "group" or pronoun
             grp = resolve_group(raw_g, last_group, explicit=(raw_g.lower() in explicit_groups_on_line))
             if not grp:
                 continue
@@ -907,6 +1008,8 @@ for text in prose_lines:
             if matched_users:
                 custom_groups.append(grp)
                 last_group = grp
+                active_group = grp
+                matched_group_on_line = True
                 for mu in matched_users:
                     group_adds.append(f"{mu}:{grp}")
 
@@ -919,10 +1022,34 @@ for text in prose_lines:
         if matched_users:
             custom_groups.append(grp)
             last_group = grp
+            active_group = grp
+            matched_group_on_line = True
             for mu in matched_users:
                 group_adds.append(f"{mu}:{grp}")
 
-    if ANON_FTP_RE.search(text):
+    for idx, acre in enumerate(GROUP_ADD_COLON_RES):
+        for mg in acre.finditer(text):
+            raw_g, u_chunk = mg.group(1), mg.group(2)
+            grp = resolve_group(raw_g, last_group, explicit=(raw_g.lower() in explicit_groups_on_line))
+            if not grp:
+                continue
+            if idx == 1 and known_users and not is_pure_user_list(u_chunk):
+                continue
+            matched_users = parse_user_list(u_chunk)
+            if matched_users:
+                custom_groups.append(grp)
+                last_group = grp
+                active_group = grp
+                matched_group_on_line = True
+                for mu in matched_users:
+                    group_adds.append(f"{mu}:{grp}")
+
+    if not matched_group_on_line and active_group:
+        # Keep active_group alive across a single intro line ending with ':'? Only if line is empty of other topics
+        if not text.endswith(":"):
+            active_group = ""
+
+    if clause_is_anon_only(text):
         ftp_mode = "anonymous_only"
     if "ftp" in text.lower() and not ftp_anon_root:
         mf = FTP_ROOT_RE.search(text)
@@ -1300,6 +1427,9 @@ sec_users() {
   uid_min="$(awk '/^[[:space:]]*UID_MIN[[:space:]]+/ {print $2; exit}' /etc/login.defs 2>/dev/null || echo 1000)"
   [[ "$uid_min" =~ ^[0-9]+$ ]] || uid_min=1000
 
+  # 0. Detect immutable/append-only auth files before attempting edits
+  check_auth_file_immutable
+
   # 1. Non-root UID 0 accounts (with safe deletion)
   while IFS=: read -r u _ uid _; do
     if [[ "$uid" == "0" && "$u" != "root" && ! "$u" =~ $SCORING_REGEX ]]; then
@@ -1322,7 +1452,11 @@ sec_users() {
       usermod -s /usr/sbin/nologin "$hu" >/dev/null 2>&1 && finding FIXED "Disabled login shell for $hu."
     elif ask_yes_no "Delete hidden user '$hu' (keeps home dir)?" destructive; then
       backup_file /etc/passwd; backup_file /etc/shadow; backup_file /etc/group
-      delete_user_keep_home "$hu" && finding FIXED "Deleted hidden user $hu."
+      if delete_user_keep_home "$hu"; then
+        finding FIXED "Deleted hidden user $hu."
+      else
+        finding WARN "Failed to delete hidden user $hu (check lsattr / cron persistence)."
+      fi
     fi
   done < <(awk -F: -v min="$uid_min" '$3>0 && $3<min && $7 !~ /(nologin|false|sync|shutdown|halt)$/ && $7!="" {print $1" (UID "$3", shell "$7", home "$6")"}' /etc/passwd)
 
@@ -1366,6 +1500,8 @@ sec_users() {
           if delete_user_keep_home "$u"; then
             finding FIXED "Removed unauthorized user $u."
             [[ -d "/home/$u" ]] && finding INFO "/home/$u kept for forensics — remove manually after checking: rm -rf /home/$u"
+          else
+            finding WARN "Failed to remove unauthorized user $u (check lsattr / cron persistence)."
           fi
         fi
       fi
@@ -1399,7 +1535,11 @@ sec_users() {
           finding SKIP "Refusing to demote current admin $m."
         elif ask_yes_no "Remove '$m' from group '$grp'?" destructive; then
           backup_file /etc/group
-          gpasswd -d "$m" "$grp" >/dev/null 2>&1 && finding FIXED "Removed $m from $grp."
+          if gpasswd -d "$m" "$grp" >/dev/null 2>&1; then
+            finding FIXED "Removed $m from $grp."
+          else
+            finding WARN "Failed to remove $m from $grp (check lsattr /etc/group)."
+          fi
         fi
       fi
     done
@@ -1429,7 +1569,11 @@ sec_users() {
       finding HIGH "User '$m' is in sensitive group '$grp'!"
       if ask_yes_no "Remove '$m' from sensitive group '$grp'?" destructive; then
         backup_file /etc/group
-        gpasswd -d "$m" "$grp" >/dev/null 2>&1 && finding FIXED "Removed $m from $grp."
+        if gpasswd -d "$m" "$grp" >/dev/null 2>&1; then
+          finding FIXED "Removed $m from $grp."
+        else
+          finding WARN "Failed to remove $m from $grp (check lsattr /etc/group)."
+        fi
       fi
     done
   done
@@ -1631,6 +1775,8 @@ configure_lockout() {
 sec_passwords() {
   banner "2. Password Policy, PAM Backdoor Hunter & Lockout"
 
+  check_auth_file_immutable
+
   # IMPORTANT ORDERING: Install libpam-pwquality FIRST so pam-auth-update cannot undo our edits later!
   if ! pkg_installed libpam-pwquality; then
     finding HIGH "libpam-pwquality is not installed (no password complexity enforcement)."
@@ -1653,6 +1799,15 @@ sec_passwords() {
       elif [[ "$content" == *pam_exec.so* ]]; then
         finding CRITICAL "Suspicious PAM module (review for backdoor): $hit"
       elif [[ "$content" == *pam_permit.so* ]]; then
+        if [[ "$content" =~ requisite[[:space:]].*pam_permit\.so && "$fname" =~ ^common-(auth|account|password|session|session-noninteractive)$ ]]; then
+          finding CRITICAL "PAM backdoor: 'requisite pam_permit.so' replaces pam_deny.so in $file ($hit)!"
+          if ask_yes_no "Restore 'requisite pam_deny.so' in $file?" destructive; then
+            backup_file "$file"
+            sed -i -E 's|^([[:space:]]*[a-z]+[[:space:]]+requisite[[:space:]]+)pam_permit\.so|\1pam_deny.so|' "$file"
+            finding FIXED "Restored requisite pam_deny.so in $file."
+          fi
+          continue
+        fi
         if [[ "$content" != *sufficient* && "$content" =~ required[[:space:]].*pam_permit\.so && "$fname" =~ $pam_stock_permit ]]; then
           continue
         fi
@@ -1685,6 +1840,19 @@ sec_passwords() {
     done
   done
 
+  # 1b. Weak password hash algorithms in /etc/shadow ($1$ MD5, $5$ SHA-256, legacy DES)
+  local wu wh
+  while IFS=: read -r wu wh _; do
+    [[ -z "$wh" || "$wh" == "!"* || "$wh" == "*"* ]] && continue
+    if [[ "$wh" == '$1$'* ]]; then
+      finding HIGH "Account '$wu' uses weak MD5 (\$1\$) password hash in /etc/shadow — re-hash with SHA-512 (chpasswd -c SHA512)!"
+    elif [[ "$wh" == '$5$'* ]]; then
+      finding WARN "Account '$wu' uses SHA-256 (\$5\$) password hash in /etc/shadow (SHA-512/yescrypt recommended)."
+    elif [[ "$wh" != '$6$'* && "$wh" != '$y$'* && "$wh" != '$2'* ]]; then
+      finding HIGH "Account '$wu' uses weak/legacy password hash format in /etc/shadow!"
+    fi
+  done < /etc/shadow
+
   # 2. /etc/login.defs aging, UMASK, and ENCRYPT_METHOD
   local max_days min_days warn_days umask_val enc
   max_days="$(awk '/^[[:space:]]*PASS_MAX_DAYS[[:space:]]+/ {print $2}' /etc/login.defs 2>/dev/null | tail -n1 || true)"
@@ -1703,7 +1871,11 @@ sec_passwords() {
       if [[ "$enc" != "YESCRYPT" ]]; then
         set_kv_file /etc/login.defs ENCRYPT_METHOD $'\t' SHA512
       fi
-      finding FIXED "Hardened /etc/login.defs."
+      if grep -qE '^[[:space:]]*PASS_MAX_DAYS[[:space:]]+90\b' /etc/login.defs 2>/dev/null; then
+        finding FIXED "Hardened /etc/login.defs."
+      else
+        finding WARN "Failed to persist /etc/login.defs changes (check lsattr / permissions)."
+      fi
     fi
   fi
 
@@ -1721,12 +1893,19 @@ sec_passwords() {
       need_chage+=("$su")
     fi
   done < /etc/shadow
-  if (( ${#need_chage[@]} > 0 )) && ask_yes_no "Apply chage -M 90 -m 7 -W 14 to ${#need_chage[@]} user(s)?"; then
+  if (( ${#need_chage[@]} > 0 )) && ask_yes_no "Apply chage -d today -M 90 -m 7 -W 14 to ${#need_chage[@]} user(s)?"; then
     backup_file /etc/shadow
+    local chage_ok=() chage_fail=() today_str
+    today_str="$(date +%Y-%m-%d)"
     for su in "${need_chage[@]}"; do
-      chage -M 90 -m 7 -W 14 "$su" 2>/dev/null || true
+      if chage -d "$today_str" -M 90 -m 7 -W 14 "$su" >/dev/null 2>&1; then
+        chage_ok+=("$su")
+      else
+        chage_fail+=("$su")
+      fi
     done
-    finding FIXED "Applied chage 90/7/14 to: ${need_chage[*]}"
+    (( ${#chage_ok[@]} > 0 )) && finding FIXED "Applied chage 90/7/14 (lastchg=$today_str) to: ${chage_ok[*]}"
+    (( ${#chage_fail[@]} > 0 )) && finding WARN "chage failed for ${#chage_fail[@]} user(s) (check lsattr /etc/shadow): ${chage_fail[*]}"
   fi
 
   # 4. Configure /etc/security/pwquality.conf (complete CyberPatriot directive set)
@@ -2071,9 +2250,15 @@ sec_firewall() {
     [[ -z "$ports" ]] && continue
     if is_critical_service "${kw%% *}"; then
       installed_any=0
-      for p in $pkgs; do
-        if pkg_installed "$p"; then installed_any=1; break; fi
-      done
+      if [[ -z "$pkgs" ]]; then
+        for p in $units; do
+          if unit_exists "$p"; then installed_any=1; break; fi
+        done
+      else
+        for p in $pkgs; do
+          if pkg_installed "$p"; then installed_any=1; break; fi
+        done
+      fi
       if [[ $installed_any -eq 1 ]]; then
         if [[ "${kw%% *}" == "ssh" ]]; then
           ssh_port="$(sshd -T 2>/dev/null | awk '/^port / {print $2; exit}' || echo 22)"
@@ -2183,6 +2368,7 @@ sec_ssh() {
 
   # Always harden sshd_config directly (even if user kept SSH running)
   local directives=(
+    "Protocol 2"
     "PermitRootLogin no"
     "PermitEmptyPasswords no"
     "HostbasedAuthentication no"
@@ -2379,19 +2565,66 @@ EOF
 
   # Nginx
   if is_critical_service nginx && [[ -f /etc/nginx/nginx.conf ]]; then
-    if ask_yes_no "Harden Nginx (server_tokens off, autoindex off)?"; then
+    if ask_yes_no "Harden Nginx (single server_tokens off, TLS 1.2/1.3, autoindex off, webroot & alias traversal)?"; then
       backup_file /etc/nginx/nginx.conf
-      if grep -qE '^[#[:space:]]*server_tokens' /etc/nginx/nginx.conf; then
-        sed -i -E 's|^[#[:space:]]*server_tokens.*|\tserver_tokens off;|' /etc/nginx/nginx.conf
-      else
-        sed -i -E '/http[[:space:]]*\{/a \\tserver_tokens off;' /etc/nginx/nginx.conf
-      fi
+      # Ensure exactly ONE active server_tokens off; inside http {}
+      python3 - /etc/nginx/nginx.conf <<'PYNGX' 2>/dev/null || true
+import re, sys
+p = sys.argv[1]
+with open(p, "r", encoding="utf-8", errors="replace") as f:
+    lines = f.readlines()
+out, seen_tok = [], False
+for ln in lines:
+    if re.search(r"^\s*#?\s*server_tokens\s+", ln):
+        if not seen_tok:
+            out.append("\tserver_tokens off;\n")
+            seen_tok = True
+        continue
+    if re.search(r"^\s*ssl_protocols\s+", ln):
+        out.append("\tssl_protocols TLSv1.2 TLSv1.3;\n")
+        continue
+    out.append(ln)
+    if not seen_tok and re.search(r"^\s*http\s*\{", ln):
+        out.append("\tserver_tokens off;\n")
+        seen_tok = True
+with open(p, "w", encoding="utf-8") as f:
+    f.writelines(out)
+PYNGX
       local nf
       for nf in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
         [[ -f "$nf" ]] || continue
         if grep -qE '^[[:space:]]*autoindex[[:space:]]+on;' "$nf"; then
           backup_file "$nf"
           sed -i -E 's/autoindex[[:space:]]+on;/autoindex off;/g' "$nf"
+        fi
+        # Detect dangerous webroots (/etc, /root, /, /var/log, /home)
+        if grep -qE '^[[:space:]]*root[[:space:]]+(/etc(/|;|[[:space:]])|/root(/|;|[[:space:]])|/var/log(/|;|[[:space:]])|/home(/|;|[[:space:]])|/;)' "$nf"; then
+          finding CRITICAL "Dangerous Nginx root directive in $nf — resetting to /var/www/html!"
+          backup_file "$nf"
+          sed -i -E 's|^([[:space:]]*root[[:space:]]+)[^;]+;|\1/var/www/html;|' "$nf"
+        fi
+        # Detect off-by-slash alias traversal (location /foo { alias /path/; })
+        if python3 - "$nf" <<'PYALIAS' 2>/dev/null; then
+import re, sys
+p = sys.argv[1]
+with open(p, "r", encoding="utf-8", errors="replace") as f:
+    lines = f.readlines()
+changed, i = False, 0
+while i < len(lines):
+    m = re.match(r"^(\s*location\s+)(/[A-Za-z0-9._-]+)(\s*\{.*)$", lines[i])
+    if m:
+        block = "".join(lines[i:min(i+8, len(lines))])
+        if re.search(r"\balias\s+[^;]+/;", block):
+            lines[i] = f"{m.group(1)}{m.group(2)}/{m.group(3)}\n"
+            changed = True
+    i += 1
+if changed:
+    with open(p, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    sys.exit(0)
+sys.exit(1)
+PYALIAS
+          finding FIXED "Fixed Nginx off-by-slash location/alias traversal in $nf."
         fi
       done
       if nginx -t >/dev/null 2>&1; then
@@ -2728,6 +2961,21 @@ sec_kernel() {
 
     sysctl --system >/dev/null 2>&1 || true
 
+    # Persist high-priority overrides in /etc/sysctl.d/99-ccp-hardening.conf (overrides 50-coredump.conf etc.)
+    local _sc99="/etc/sysctl.d/99-ccp-hardening.conf"
+    [[ -f "$_sc99" ]] && backup_file "$_sc99" || record_created_file "$_sc99"
+    cat > "$_sc99" <<'EOF'
+# Managed by cp-super-harden.sh
+fs.suid_dumpable = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+EOF
+    local _sr_if
+    for _sr_if in /proc/sys/net/ipv4/conf/*/send_redirects; do
+      [[ -e "$_sr_if" ]] || continue
+      sysctl -w "net.ipv4.conf.$(basename "$(dirname "$_sr_if")").send_redirects=0" >/dev/null 2>&1 || true
+    done
+
     # Enforce directly via sysctl -w and verify every live key
     local still_wrong=0
     for item in "${sysctl_kv[@]}"; do
@@ -3020,7 +3268,7 @@ sec_backdoors() {
   # 2. Live listening backdoors (ss -tulpnH), backing scripts & suspicious processes
   local re_listen='^(nc|nc\.traditional|ncat|netcat|socat|python[0-9.]*|perl[0-9.]*|ruby|php[0-9.]*|bash|sh|dash|zsh|node|lua)$'
   local re_ss_proc='users:\(\("([^"]+)",pid=([0-9]+)'
-  local lline pid pname seen_pids="" pcmd ppid ppcmd tok bs bs_base pf
+  local lline pid pname seen_pids="" handled_bscripts="" pcmd ppid ppcmd tok bs bs_base pf
   local bscripts=()
   while IFS= read -r lline; do
     [[ -z "$lline" || "$lline" =~ $SCORING_REGEX ]] && continue
@@ -3063,7 +3311,9 @@ sec_backdoors() {
           fi
         fi
         for bs in "${bscripts[@]}"; do
+          in_list "$bs" "$handled_bscripts" || handled_bscripts+=" $bs"
           if ask_yes_no "Back up and delete non-packaged backdoor script '$bs'?" destructive; then
+            command -v chattr >/dev/null 2>&1 && chattr -ia "$bs" 2>/dev/null || true
             backup_file "$bs"
             rm -f -- "$bs" && finding FIXED "Removed backdoor script $bs."
           fi
@@ -3140,10 +3390,35 @@ sec_backdoors() {
         fi
       fi
     elif [[ "$cronf" == "/etc/crontab" ]]; then
-      hits="$(grep -nE "$re_susp" "$cronf" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+      local re_cron_bot="(${re_susp}|chattr[[:space:]]|adduser[[:space:]]|useradd[[:space:]]|chpasswd|cron\.minutely|/usr/bin/[a-zA-Z0-9._-]+\.sh|/bin/[a-zA-Z0-9._-]+\.sh)"
+      hits="$(grep -nE "$re_cron_bot" "$cronf" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
       if [[ -n "$hits" ]]; then
         finding CRITICAL "Suspicious entry in /etc/crontab:"
         printf '%s\n' "$hits" | sed 's/^/    /' | tee -a "$REPORT_FILE"
+        if ask_yes_no "Comment out suspicious entry in /etc/crontab?" destructive; then
+          backup_file "$cronf"
+          local _tmp_ct
+          _tmp_ct="$(mktemp)"
+          awk -v pat="$re_cron_bot" '$0 !~ /^[[:space:]]*#/ && $0 ~ pat { print "# DISABLED-BY-CCP: " $0; next } { print }' "$cronf" > "$_tmp_ct" && cat "$_tmp_ct" > "$cronf"
+          rm -f "$_tmp_ct"
+          finding FIXED "Commented out suspicious entry in /etc/crontab."
+        fi
+        # Flag any unowned script referenced by the suspicious cron line
+        local _tok _sp
+        for _tok in $(printf '%s' "$hits" | grep -oE '[A-Za-z0-9._/-]+\.sh' | sort -u || true); do
+          _sp=""
+          if [[ -f "$_tok" ]]; then _sp="$_tok"
+          else _sp="$(command -v "$_tok" 2>/dev/null || true)"; fi
+          if [[ -n "$_sp" && -f "$_sp" ]] && not_owned "$_sp"; then
+            in_list "$_sp" "$handled_bscripts" || handled_bscripts+=" $_sp"
+            finding CRITICAL "Unowned script referenced by /etc/crontab: $_sp"
+            if ask_yes_no "Remove unowned cron script $_sp?" destructive; then
+              command -v chattr >/dev/null 2>&1 && chattr -ia "$_sp" 2>/dev/null || true
+              backup_file "$_sp"
+              rm -f "$_sp" && finding FIXED "Removed $_sp."
+            fi
+          fi
+        done
       fi
     fi
   done
@@ -3178,6 +3453,74 @@ sec_backdoors() {
     finding WARN "/etc/rc.local contains active commands — inspect manually!"
   fi
 
+  # 4b. Non-packaged scripts launched by cron/systemd/rc.local/init.d (catches non-running backdoors!)
+  local re_interp='^(python[0-9.]*|perl[0-9.]*|ruby|php[0-9.]*|bash|sh|dash|zsh|nc|nc\.traditional|ncat|netcat|socat)$'
+  local re_script_ext='\.(py|pl|rb|php|sh)$'
+  local _pf_list=() _pf _cand _pl _prev_tok _pt _is_unowned_unit _tmp_p4
+  for _pf in /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/* /etc/rc.local \
+             /etc/systemd/system/*.service /lib/systemd/system/*.service /etc/init.d/*; do
+    [[ -f "$_pf" && ! -L "$_pf" ]] || continue
+    [[ "$_pf" =~ $SCORING_REGEX ]] && continue
+    case "${_pf##*/}" in snap-*|*vmware*|*vmtools*|*open-vm-tools*|*vbox*|*virtualbox*) continue ;; esac
+    if [[ "$_pf" == *.service || "$_pf" == /etc/init.d/* ]]; then
+      not_owned "$_pf" || continue
+    fi
+    _pf_list+=("$_pf")
+  done
+  for _pf in "${_pf_list[@]}"; do
+    while IFS= read -r _pl; do
+      [[ -z "$_pl" || "$_pl" =~ ^[[:space:]]*# ]] && continue
+      if [[ "$_pf" == *.service ]]; then
+        [[ "$_pl" =~ ^[[:space:]]*ExecStart(Pre|Post)?= ]] || continue
+      fi
+      _prev_tok=""
+      for _pt in $_pl; do
+        _cand="${_pt#*=}"
+        _cand="${_cand%\"}"
+        _cand="${_cand#\"}"
+        _cand="${_cand%\'}"
+        _cand="${_cand#\'}"
+        _cand="${_cand%;}"
+        local _is_interp_arg=0
+        if [[ -n "$_prev_tok" && "${_prev_tok##*/}" =~ $re_interp ]]; then
+          _is_interp_arg=1
+        fi
+        _prev_tok="$_cand"
+        [[ "$_cand" == /* ]] || continue
+        case "$_cand" in
+          /etc/*|/var/log/*|"$WORK_DIR"/*|/proc/*|/sys/*|/dev/*|/run/*) continue ;;
+        esac
+        [[ "$_cand" =~ $SCORING_REGEX ]] && continue
+        if [[ "$_cand" =~ $re_script_ext || $_is_interp_arg -eq 1 ]]; then
+          [[ -f "$_cand" ]] || continue
+          not_owned "$_cand" || continue
+          in_list "$_cand" "$handled_bscripts" && continue
+          handled_bscripts+=" $_cand"
+          finding CRITICAL "Persistence file '$_pf' runs non-packaged script: $_cand"
+          if [[ "$_pf" == *.service ]]; then
+            if ask_yes_no "Disable and stop systemd unit '${_pf##*/}' launching '$_cand'?" destructive; then
+              backup_file "$_pf"
+              systemctl disable --now "${_pf##*/}" 2>/dev/null || true
+              finding FIXED "Disabled systemd unit ${_pf##*/}."
+            fi
+          elif ask_yes_no "Comment out lines launching '${_cand##*/}' in $_pf?" destructive; then
+            backup_file "$_pf"
+            _tmp_p4="$(mktemp)"
+            awk -v bfull="$_cand" '$0 !~ /^[[:space:]]*#/ && index($0, bfull) > 0 { print "# DISABLED-BY-CCP: " $0; next } { print }' "$_pf" > "$_tmp_p4" && cat "$_tmp_p4" > "$_pf"
+            rm -f "$_tmp_p4"
+            finding FIXED "Commented out persistence line for $_cand in $_pf."
+          fi
+          if ask_yes_no "Kill if running, back up, and delete non-packaged script '$_cand'?" destructive; then
+            pkill -f -- "$_cand" 2>/dev/null || true
+            command -v chattr >/dev/null 2>&1 && chattr -ia "$_cand" 2>/dev/null || true
+            backup_file "$_cand"
+            rm -f -- "$_cand" && finding FIXED "Removed non-packaged persistence script $_cand."
+          fi
+        fi
+      done
+    done < "$_pf"
+  done
+
   # 5. Shell RC & alias hijack check
   local re_rc_bad='(LD_PRELOAD=|PROMPT_COMMAND=|alias[[:space:]]+(sudo|su|ls|ps|ss|netstat|apt|apt-get|passwd|ufw|cat)=)'
   local rcf
@@ -3186,6 +3529,13 @@ sec_backdoors() {
              /home/*/.bashrc /home/*/.profile /home/*/.bash_profile /home/*/.bash_aliases /home/*/.zshrc; do
     [[ -f "$rcf" ]] || continue
     hits="$(grep -nE "($re_susp|$re_rc_bad)" "$rcf" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+    # Filter stock Ubuntu/Debian false positives (color ls alias & VTE prompt command)
+    if [[ -n "$hits" ]]; then
+      hits="$(printf '%s\n' "$hits" | grep -vE "alias[[:space:]]+ls=['\"]ls[[:space:]]+--color=auto['\"]" || true)"
+      if [[ "$rcf" == "/etc/profile.d/vte-2.91.sh" ]]; then
+        hits="$(printf '%s\n' "$hits" | grep -vE 'PROMPT_COMMAND="__vte_prompt_command"' || true)"
+      fi
+    fi
     if [[ -n "$hits" ]]; then
       finding CRITICAL "Suspicious shell hook/alias in $rcf:"
       printf '%s\n' "$hits" | sed 's/^/    /' | tee -a "$REPORT_FILE"
@@ -3241,6 +3591,31 @@ sec_backdoors() {
       if [[ -e "/usr/bin/$bname" || -e "/bin/$bname" || -e "/usr/sbin/$bname" || -e "/sbin/$bname" ]]; then
         finding CRITICAL "PATH-shadow binary in /usr/local: $ulb shadows system '$bname'!"
       fi
+    fi
+  done
+
+  # 8b. Unpackaged regular files in /usr/bin & /usr/sbin (fast comm -23 against owned DB)
+  build_owned_db
+  local _ubf
+  while IFS= read -r _ubf; do
+    [[ -z "$_ubf" || "$_ubf" =~ $SCORING_REGEX ]] && continue
+    finding CRITICAL "Unpackaged file in system binary dir: $_ubf (possible exploit/PoC/backdoor)"
+    if ask_yes_no "Remove unpackaged file $_ubf (backed up first)?" destructive; then
+      command -v chattr >/dev/null 2>&1 && chattr -ia "$_ubf" 2>/dev/null || true
+      backup_file "$_ubf"
+      rm -f "$_ubf" && finding FIXED "Removed unpackaged file $_ubf."
+    fi
+  done < <(comm -23 <(find /usr/bin /usr/sbin -maxdepth 1 -type f 2>/dev/null | sort -u) "$OWNED_DB" 2>/dev/null || true)
+
+  # 8c. Suspicious top-level hidden files in /home/.*
+  local _hf
+  for _hf in /home/.*; do
+    [[ -f "$_hf" ]] || continue
+    finding HIGH "Suspicious hidden file directly in /home: $_hf"
+    if ask_yes_no "Remove hidden file $_hf (backed up first)?" destructive; then
+      command -v chattr >/dev/null 2>&1 && chattr -ia "$_hf" 2>/dev/null || true
+      backup_file "$_hf"
+      rm -f "$_hf" && finding FIXED "Removed $_hf."
     fi
   done
 
@@ -3462,11 +3837,21 @@ EOF
     crit_up="$(apt list --upgradable 2>/dev/null | grep -E '^(chromium|chromium-browser|firefox|firefox-esr|openssh-server|openssl|sudo|linux-image)' | cut -d/ -f1 | tr '\n' ' ' | xargs 2>/dev/null || true)"
     [[ -n "$crit_up" ]] && finding HIGH "Critical packages with updates available: $crit_up"
     if ask_yes_no "Run apt-get dist-upgrade and snap refresh now?"; then
-      apt-get dist-upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+      local _up_rc=0
+      apt-get dist-upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" || _up_rc=$?
       if command -v snap >/dev/null 2>&1; then
         snap refresh 2>/dev/null || true
       fi
-      finding FIXED "Completed dist-upgrade (and snap refresh if available)."
+      # Re-strip nullok if dist-upgrade triggered pam-auth-update
+      if grep -qE '^[[:space:]]*auth[[:space:]].*pam_unix\.so.*nullok' /etc/pam.d/common-auth 2>/dev/null; then
+        sed -i -E '/^[[:space:]]*auth[[:space:]].*pam_unix\.so/ s/[[:space:]]+nullok(_secure)?//g' /etc/pam.d/common-auth
+        finding INFO "Re-stripped nullok from /etc/pam.d/common-auth after dist-upgrade."
+      fi
+      if (( _up_rc == 0 )); then
+        finding FIXED "Completed dist-upgrade (and snap refresh if available)."
+      else
+        finding WARN "apt-get dist-upgrade exited with code $_up_rc — inspect dpkg errors above!"
+      fi
     fi
   fi
 
@@ -3514,7 +3899,7 @@ sec_apparmor() {
     local comp=()
     while IFS= read -r p; do
       [[ -n "$p" ]] && comp+=("$p")
-    done < <(aa-status 2>/dev/null | awk '/profiles are in complain mode/{f=1;next} /profiles are in /{f=0} f && NF{print $1}' || true)
+    done < <(aa-status 2>/dev/null | awk '/profiles are in complain mode/{f=1;next} /^[0-9]+ (profiles|processes) /{f=0} f && NF{print $1}' || true)
     if (( ${#comp[@]} > 0 )); then
       finding WARN "${#comp[@]} AppArmor profile(s) in complain mode: ${comp[*]}"
       if ask_yes_no "Set complain-mode profile(s) to enforce (aa-enforce)?"; then
@@ -3668,6 +4053,7 @@ sec_desktop() {
     if ask_yes_no "Harden $gdm_conf (disable AutomaticLogin/TimedLogin, DisallowTCP, disable XDMCP)?"; then
       set_ini_key "$gdm_conf" daemon AutomaticLoginEnable false
       set_ini_key "$gdm_conf" daemon TimedLoginEnable false
+      sed -i -E 's|^([[:space:]]*AutomaticLogin[[:space:]]*=.*)|#\1|' "$gdm_conf"
       set_ini_key "$gdm_conf" security DisallowTCP true
       set_ini_key "$gdm_conf" xdmcp Enable false
       if [[ -f /etc/gdm3/greeter.dconf-defaults ]]; then
