@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.3.0"
+SCRIPT_VERSION="2.4.0"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -58,6 +58,49 @@ NEW_PASSWORD=""
 EXTRA_PORTS=""
 README_LOADED=0
 
+# OS detection state (Mint 20-22, Debian 11-12, Ubuntu 20.04-24.04)
+OS_ID="unknown"
+OS_PRETTY="Unknown Linux"
+OS_CODENAME=""
+UBUNTU_CODENAME=""
+IS_MINT=0
+IS_DEBIAN=0
+IS_UBUNTU=0
+DESKTOP="none"
+DISPLAY_MANAGER="none"
+
+detect_os() {
+  if [[ -f /etc/os-release ]]; then
+    OS_ID="$(awk -F= '/^ID=/{gsub(/"/,"",$2); print tolower($2)}' /etc/os-release 2>/dev/null | head -n1 || echo unknown)"
+    OS_PRETTY="$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null | head -n1 || echo "Unknown Linux")"
+    OS_CODENAME="$(awk -F= '/^VERSION_CODENAME=/{gsub(/"/,"",$2); print tolower($2)}' /etc/os-release 2>/dev/null | head -n1 || true)"
+    UBUNTU_CODENAME="$(awk -F= '/^UBUNTU_CODENAME=/{gsub(/"/,"",$2); print tolower($2)}' /etc/os-release 2>/dev/null | head -n1 || true)"
+  fi
+  case "$OS_ID" in
+    linuxmint) IS_MINT=1 ;;
+    debian)    IS_DEBIAN=1 ;;
+    ubuntu)    IS_UBUNTU=1 ;;
+  esac
+  if [[ -n "${XDG_CURRENT_DESKTOP:-}" ]]; then
+    DESKTOP="$XDG_CURRENT_DESKTOP"
+  elif command -v cinnamon-session >/dev/null 2>&1; then
+    DESKTOP="Cinnamon"
+  elif command -v mate-session >/dev/null 2>&1; then
+    DESKTOP="MATE"
+  elif command -v xfce4-session >/dev/null 2>&1; then
+    DESKTOP="Xfce"
+  elif command -v gnome-shell >/dev/null 2>&1; then
+    DESKTOP="GNOME"
+  fi
+  if [[ -f /etc/X11/default-display-manager ]]; then
+    DISPLAY_MANAGER="$(basename "$(cat /etc/X11/default-display-manager 2>/dev/null || echo none)")"
+  elif [[ -d /etc/lightdm ]]; then
+    DISPLAY_MANAGER="lightdm"
+  elif [[ -d /etc/gdm3 ]]; then
+    DISPLAY_MANAGER="gdm3"
+  fi
+}
+
 # Current invoking admin (never lock out!)
 CURRENT_ADMIN="${SUDO_USER:-$(logname 2>/dev/null || echo "")}"
 HOST_NAME="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo localhost)"
@@ -82,25 +125,25 @@ RE_PROHIB_HACKING='^(hydra|hydra-gtk|thc-hydra|john|john-data|nmap|zenmap|wiresh
 RE_PROHIB_GAMES='^(aisleriot|sol|gnome-mahjongg|gnome-mines|gnome-sudoku|gnome-chess|gnome-robots|gnome-tetravex|gnome-nibbles|gnome-klotski|gnome-taquin|gnome-games|gnome-2048|four-in-a-row|five-or-more|hitori|iagno|lightsoff|quadrapassel|swell-foop|tali|sgt-puzzles|freeciv|freeciv-server|freeciv-client-gtk3|freeciv-client-gtk4|minetest|minetest-server|luanti|supertux|supertuxkart|0ad|wesnoth|wesnoth-core|openttd|frozen-bubble|pingus|neverball|neverputt|extremetuxracer|xonotic|armagetronad|chromium-bsu|freedoom|prboom-plus|openarena|nethack-console|nethack-x11|bsdgames|pacman4console|ninvaders|moon-buggy|steam|steam-installer|steam-launcher|lutris|playonlinux|mahjongg|kpat|ksudoku|kmines|kmahjongg|knights|kdegames|pychess|gnuchess|xboard|tuxpaint|tuxmath|tuxtype|warzone2100|alien-arena|assaultcube|teeworlds|hedgewars|scummvm|dosbox|mame|retroarch|snes9x-gtk|fceux|mupen64plus-ui-console|dolphin-emu|pcsx2|openra|redeclipse|sauerbraten|gbrainy|kobodeluxe|xmoto|mines|solitaire|kapman|katomic|kblackbox|kblocks|kbounce|kbreakout|kdiamond|kfourinline|kgoldrunner|kigo|killbots|kiriki|kjumpingcube|klickety|klines|knetwalk|kolf|kollision|konquest|kreversi|kshisen|ksirk|ksnakeduel|kspaceduel|ksquares|ktuberling|kubrick|lskat|palapeli|picmi|granatier|bovo|bomber)$'
 RE_PROHIB_P2P='^(transmission|transmission-gtk|transmission-qt|transmission-cli|transmission-common|transmission-daemon|deluge|deluged|deluge-gtk|deluge-web|qbittorrent|qbittorrent-nox|vuze|azureus|ktorrent|frostwire|rtorrent|amule|amule-daemon|nicotine|eiskaltdcpp|eiskaltdcpp-gtk|eiskaltdcpp-qt|gtk-gnutella|bittornado|tixati|fragments|biglybt)$'
 RE_PROHIB_REMOTE='^(teamviewer|anydesk|rustdesk|x11vnc|tightvncserver|tigervnc-standalone-server|tigervnc-scraping-server|vino|xrdp|realvnc-vnc-server|nomachine|remmina-plugin-vnc)$'
-RE_PROHIB_REVIEW='^(tcpdump|netcat-openbsd|socat|telnet|ftp|tnftp|tor|torbrowser-launcher|aria2|hexchat|irssi|weechat|pidgin|remmina|nfs-common|smbclient|rdesktop|freerdp2-x11|ophcrack-data)$'
+RE_PROHIB_REVIEW='^(tcpdump|netcat-openbsd|socat|telnet|ftp|tnftp|tor|torbrowser-launcher|aria2|hexchat|irssi|weechat|pidgin|remmina|nfs-common|smbclient|rdesktop|freerdp2-x11|ophcrack-data|warpinator)$'
 RE_SEC_GAMES='(^|/)games$'
 RE_GAME_SKIP='^(lib|fonts-)'
 
 detect_prohibited_apt_preview() {
   local hits="" st sec pkg
-  while IFS=$'\t' read -r st sec pkg; do
+  while IFS='|' read -r st sec pkg; do
     [[ "$st" == "install ok installed" && -n "$pkg" ]] || continue
     [[ "$pkg" =~ $SCORING_REGEX ]] && continue
     is_critical_service "$pkg" && continue
     if in_list "$pkg" "$PROHIBITED_SOFTWARE" \
        || [[ "$pkg" =~ $RE_PROHIB_HACKING ]] \
        || [[ "$pkg" =~ $RE_PROHIB_GAMES ]] \
-       || ([[ "$sec" =~ $RE_SEC_GAMES ]] && [[ ! "$pkg" =~ $RE_GAME_SKIP ]]) \
+       || { [[ "$sec" =~ $RE_SEC_GAMES ]] && [[ ! "$pkg" =~ $RE_GAME_SKIP ]]; } \
        || [[ "$pkg" =~ $RE_PROHIB_P2P ]] \
        || [[ "$pkg" =~ $RE_PROHIB_REMOTE ]]; then
       hits+=" $pkg"
     fi
-  done < <(dpkg-query -W -f='${Status}\t${Section}\t${Package}\n' 2>/dev/null || true)
+  done < <(dpkg-query -W -f='${Status}|${Section}|${Package}\n' 2>/dev/null || true)
   printf '%s' "$hits" | xargs 2>/dev/null || true
 }
 
@@ -1255,6 +1298,17 @@ sec_users() {
     done
   done
 
+  if getent group sambashare >/dev/null 2>&1; then
+    local ss_mem
+    ss_mem="$(getent group sambashare | cut -d: -f4 | tr ',' ' ' || true)"
+    for m in $ss_mem; do
+      [[ -z "$m" || "$m" == "root" || "$m" =~ $SCORING_REGEX ]] && continue
+      if ! in_list "$m" "$AUTHORIZED_ADMINS"; then
+        finding WARN "Non-admin user '$m' is in 'sambashare' group (can create user shares — review against README)."
+      fi
+    done
+  fi
+
   # 8. Safe strong password reset (validates strength, excludes current admin)
   if [[ "$MODE" == "apply" ]]; then
     if [[ -z "$NEW_PASSWORD" && $ASSUME_YES -eq 0 ]] && ask_yes_no "Reset passwords for authorized users (excluding $CURRENT_ADMIN) to a new strong password?"; then
@@ -1314,20 +1368,22 @@ sec_users() {
     done
   fi
 
-  # 9. Lock root password LAST (only after sudo sync verified!)
+  # 9. Lock root password LAST (catches blank NP AND active P passwords; guards against lockout!)
   local root_status
   root_status="$(passwd -S root 2>/dev/null | awk '{print $2}' || echo "")"
-  if [[ "$root_status" != L* && "$root_status" != "NP" ]]; then
-    if [[ -z "${SUDO_USER:-}" || "$SUDO_USER" == "root" ]]; then
-      finding SKIP "Root password is unlocked, but script was not run via sudo — refusing to lock root."
-    elif ! id -nG "$SUDO_USER" 2>/dev/null | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel'; then
-      finding SKIP "Root password is unlocked, but $SUDO_USER is not in sudo/admin/wheel — refusing to lock root."
+  if [[ "$root_status" != L* ]]; then
+    if [[ "$root_status" == "NP" ]]; then
+      finding CRITICAL "Root account has a BLANK password (NP)!"
     else
       finding WARN "Root account has an active password (consider locking with passwd -l root)."
-      if ask_yes_no "Lock the root password (passwd -l root)?"; then
-        backup_file /etc/shadow
-        passwd -l root >/dev/null 2>&1 && finding FIXED "Locked root password."
-      fi
+    fi
+    if [[ -z "${SUDO_USER:-}" || "$SUDO_USER" == "root" ]]; then
+      finding SKIP "Refusing to lock root because script was not run via sudo."
+    elif ! id -nG "$SUDO_USER" 2>/dev/null | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel'; then
+      finding SKIP "Refusing to lock root because $SUDO_USER is not in sudo/admin/wheel."
+    elif ask_yes_no "Lock the root password (passwd -l root)?"; then
+      backup_file /etc/shadow
+      passwd -l root >/dev/null 2>&1 && finding FIXED "Locked root password."
     fi
   fi
 }
@@ -2208,10 +2264,16 @@ EOF
     fi
   fi
 
-  # vsftpd (always check chroot & anon write flags even if anonymous_enable=NO!)
+  # vsftpd (always check all 8 hardening keys + optional FTPS encryption!)
   if is_critical_service vsftpd && [[ -f /etc/vsftpd.conf ]]; then
-    if grep -qiE '^[[:space:]]*anonymous_enable=YES' /etc/vsftpd.conf || ! grep -qiE '^[[:space:]]*chroot_local_user=YES' /etc/vsftpd.conf; then
-      finding HIGH "vsftpd (/etc/vsftpd.conf) needs hardening (anonymous_enable / chroot_local_user)."
+    local vs_missing=0 vs_kv vs_k vs_v
+    for vs_kv in "anonymous_enable=NO" "anon_upload_enable=NO" "anon_mkdir_write_enable=NO" "anon_other_write_enable=NO" \
+                 "chroot_local_user=YES" "allow_writeable_chroot=YES" "xferlog_enable=YES" "hide_ids=YES"; do
+      vs_k="${vs_kv%%=*}"; vs_v="${vs_kv#*=}"
+      grep -qiE "^[[:space:]]*${vs_k}[[:space:]]*=[[:space:]]*${vs_v}[[:space:]]*$" /etc/vsftpd.conf || vs_missing=1
+    done
+    if [[ $vs_missing -eq 1 ]]; then
+      finding HIGH "vsftpd (/etc/vsftpd.conf) is missing one or more hardening settings (anon/chroot/xferlog/hide_ids)."
       if ask_yes_no "Harden /etc/vsftpd.conf (no anon, chroot_local_user=YES, allow_writeable_chroot=YES, xferlog, hide_ids)?"; then
         set_kv_file /etc/vsftpd.conf anonymous_enable "=" NO
         set_kv_file /etc/vsftpd.conf anon_upload_enable "=" NO
@@ -2223,6 +2285,28 @@ EOF
         set_kv_file /etc/vsftpd.conf hide_ids "=" YES
         restart_or_rollback vsftpd /etc/vsftpd.conf
         finding FIXED "Hardened /etc/vsftpd.conf."
+      fi
+    fi
+    if ! grep -qiE '^[[:space:]]*ssl_enable[[:space:]]*=[[:space:]]*YES' /etc/vsftpd.conf; then
+      local vs_cert vs_key
+      vs_cert="$(awk -F= '/^[[:space:]]*rsa_cert_file/{gsub(/[[:space:]]/,"",$2); print $2}' /etc/vsftpd.conf 2>/dev/null | tail -n1 || true)"
+      vs_key="$(awk -F= '/^[[:space:]]*rsa_private_key_file/{gsub(/[[:space:]]/,"",$2); print $2}' /etc/vsftpd.conf 2>/dev/null | tail -n1 || true)"
+      vs_cert="${vs_cert:-/etc/ssl/certs/ssl-cert-snakeoil.pem}"
+      vs_key="${vs_key:-/etc/ssl/private/ssl-cert-snakeoil.key}"
+      if [[ -f "$vs_cert" && -f "$vs_key" ]]; then
+        finding WARN "vsftpd FTPS encryption is disabled (ssl_enable=NO; passwords sent in plaintext)."
+        if ask_yes_no "Enable FTPS TLS encryption in /etc/vsftpd.conf (requires TLS-capable FTP client)?" destructive; then
+          set_kv_file /etc/vsftpd.conf rsa_cert_file "=" "$vs_cert"
+          set_kv_file /etc/vsftpd.conf rsa_private_key_file "=" "$vs_key"
+          set_kv_file /etc/vsftpd.conf ssl_enable "=" YES
+          set_kv_file /etc/vsftpd.conf ssl_tlsv1 "=" YES
+          set_kv_file /etc/vsftpd.conf ssl_sslv2 "=" NO
+          set_kv_file /etc/vsftpd.conf ssl_sslv3 "=" NO
+          set_kv_file /etc/vsftpd.conf force_local_logins_ssl "=" YES
+          set_kv_file /etc/vsftpd.conf force_local_data_ssl "=" YES
+          restart_or_rollback vsftpd /etc/vsftpd.conf
+          finding FIXED "Enabled FTPS TLS in /etc/vsftpd.conf."
+        fi
       fi
     fi
   fi
@@ -2476,11 +2560,11 @@ sec_software() {
 
   local found_hacking=() found_games=() found_p2p=() found_remote=() found_readme=() found_rc=() review=()
   local st sec pkg
-  while IFS=$'\t' read -r st sec pkg; do
+  while IFS='|' read -r st sec pkg; do
     [[ -n "$pkg" ]] || continue
     [[ "$pkg" =~ $SCORING_REGEX ]] && continue
     if [[ "$st" == "deinstall ok config-files" ]]; then
-      if [[ "$pkg" =~ $RE_PROHIB_HACKING ]] || [[ "$pkg" =~ $RE_PROHIB_GAMES ]] || ([[ "$sec" =~ $RE_SEC_GAMES ]] && [[ ! "$pkg" =~ $RE_GAME_SKIP ]]) || [[ "$pkg" =~ $RE_PROHIB_P2P ]] || [[ "$pkg" =~ $RE_PROHIB_REMOTE ]] || in_list "$pkg" "$PROHIBITED_SOFTWARE"; then
+      if [[ "$pkg" =~ $RE_PROHIB_HACKING ]] || [[ "$pkg" =~ $RE_PROHIB_GAMES ]] || { [[ "$sec" =~ $RE_SEC_GAMES ]] && [[ ! "$pkg" =~ $RE_GAME_SKIP ]]; } || [[ "$pkg" =~ $RE_PROHIB_P2P ]] || [[ "$pkg" =~ $RE_PROHIB_REMOTE ]] || in_list "$pkg" "$PROHIBITED_SOFTWARE"; then
         found_rc+=("$pkg")
       fi
       continue
@@ -2493,7 +2577,7 @@ sec_software() {
     if [[ "$pkg" =~ $RE_PROHIB_HACKING ]]; then
       found_hacking+=("$pkg")
       finding HIGH "[Hacking Tool] Prohibited APT package installed: $pkg"
-    elif [[ "$pkg" =~ $RE_PROHIB_GAMES ]] || ([[ "$sec" =~ $RE_SEC_GAMES ]] && [[ ! "$pkg" =~ $RE_GAME_SKIP ]]); then
+    elif [[ "$pkg" =~ $RE_PROHIB_GAMES ]] || { [[ "$sec" =~ $RE_SEC_GAMES ]] && [[ ! "$pkg" =~ $RE_GAME_SKIP ]]; }; then
       found_games+=("$pkg")
       finding HIGH "[Game] Prohibited APT package installed: $pkg"
     elif [[ "$pkg" =~ $RE_PROHIB_P2P ]]; then
@@ -2509,7 +2593,7 @@ sec_software() {
       review+=("$pkg")
       finding WARN "[Review] Package installed (may be preinstalled/legitimate): $pkg"
     fi
-  done < <(dpkg-query -W -f='${Status}\t${Section}\t${Package}\n' 2>/dev/null || true)
+  done < <(dpkg-query -W -f='${Status}|${Section}|${Package}\n' 2>/dev/null || true)
 
   local total_hits=$(( ${#found_hacking[@]} + ${#found_games[@]} + ${#found_p2p[@]} + ${#found_remote[@]} + ${#found_readme[@]} ))
   if (( total_hits == 0 )); then
@@ -2982,6 +3066,9 @@ sec_updates() {
           fi
         fi
       fi
+      if [[ "$os_id" == "linuxmint" ]] && ! printf '%s\n' "$active_sources" | grep -qi 'packages\.linuxmint\.com'; then
+        finding WARN "Linux Mint repository (packages.linuxmint.com) not detected in APT sources — check Software Sources!"
+      fi
     fi
   fi
 
@@ -3020,17 +3107,22 @@ APT::Periodic::Unattended-Upgrade "1";
 APT::Periodic::Download-Upgradeable-Packages "1";
 APT::Periodic::AutocleanInterval "7";
 EOF
-    if [[ -f /etc/apt/apt.conf.d/10periodic ]]; then
-      backup_file /etc/apt/apt.conf.d/10periodic
-      set_kv_file /etc/apt/apt.conf.d/10periodic 'APT::Periodic::Update-Package-Lists' " " '"1";'
-      set_kv_file /etc/apt/apt.conf.d/10periodic 'APT::Periodic::Download-Upgradeable-Packages' " " '"1";'
-    fi
+    local pconf="/etc/apt/apt.conf.d/10periodic"
+    [[ -f "$pconf" ]] && backup_file "$pconf" || record_created_file "$pconf"
+    cat > "$pconf" <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Download-Upgradeable-Packages "1";
+APT::Periodic::AutocleanInterval "7";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
     if [[ -f /etc/apt/apt.conf.d/50unattended-upgrades ]]; then
       backup_file /etc/apt/apt.conf.d/50unattended-upgrades
       sed -i -E 's|^[[:space:]]*Unattended-Upgrade::Automatic-Reboot[[:space:]]+"true";|Unattended-Upgrade::Automatic-Reboot "false";|' /etc/apt/apt.conf.d/50unattended-upgrades
     fi
-    if command -v mintupdate-automation >/dev/null 2>&1; then
+    if [[ $IS_MINT -eq 1 ]] && command -v mintupdate-automation >/dev/null 2>&1; then
+      mintupdate-automation autorefresh enable >/dev/null 2>&1 || true
       mintupdate-automation upgrade enable >/dev/null 2>&1 || true
+      finding INFO "Enabled Linux Mint Update Manager autorefresh & auto-upgrade."
     fi
     finding FIXED "Configured daily automatic updates."
   fi
@@ -3239,6 +3331,9 @@ sec_desktop() {
       fi
       finding FIXED "Hardened LightDM in /etc/lightdm/lightdm.conf."
     fi
+    if [[ $IS_MINT -eq 1 && -f /etc/lightdm/slick-greeter.conf ]]; then
+      finding INFO "Linux Mint Slick Greeter config found: /etc/lightdm/slick-greeter.conf (review manually if needed)."
+    fi
   fi
 
   # 2. GDM3 (Ubuntu custom.conf & Debian daemon.conf — independent of LightDM!)
@@ -3338,8 +3433,31 @@ automount=false
 automount-open=false
 autorun-never=true
 EOF
+      local dlocks="/etc/dconf/db/local.d/locks/00-cp-super-locks"
+      record_created_file "$dlocks"
+      cat > "$dlocks" <<'EOF'
+/org/gnome/desktop/screensaver/lock-enabled
+/org/gnome/desktop/screensaver/lock-delay
+/org/gnome/desktop/screensaver/idle-activation-enabled
+/org/gnome/desktop/session/idle-delay
+/org/gnome/desktop/media-handling/automount
+/org/gnome/desktop/media-handling/automount-open
+/org/gnome/desktop/media-handling/autorun-never
+/org/cinnamon/desktop/screensaver/lock-enabled
+/org/cinnamon/desktop/screensaver/lock-delay
+/org/cinnamon/desktop/session/idle-delay
+/org/cinnamon/desktop/media-handling/automount
+/org/cinnamon/desktop/media-handling/automount-open
+/org/cinnamon/desktop/media-handling/autorun-never
+/org/mate/screensaver/lock-enabled
+/org/mate/screensaver/idle-activation-enabled
+/org/mate/desktop/session/idle-delay
+/org/mate/media-handling/automount
+/org/mate/media-handling/automount-open
+/org/mate/media-handling/autorun-never
+EOF
       dconf update 2>/dev/null || true
-      finding FIXED "Configured dconf screen lock & media automount defaults."
+      finding FIXED "Configured and locked dconf screen lock & media automount defaults."
     fi
   fi
 }
@@ -3381,7 +3499,10 @@ sec_browser() {
       fi
     done
 
-    # 2. Write LOCKED policies.json for Firefox and Firefox-ESR
+    # 2. Check existing Mint/ESR distribution policy and write LOCKED policies.json
+    local dist_pol="/usr/lib/firefox/distribution/policies.json"
+    [[ -f "$dist_pol" ]] && finding INFO "Native Firefox distribution policy found: $dist_pol (review if weakened)."
+
     local pol_dirs=(/etc/firefox/policies)
     [[ -d /etc/firefox-esr || -x /usr/bin/firefox-esr ]] && pol_dirs+=(/etc/firefox-esr/policies)
 
@@ -3415,7 +3536,7 @@ sec_browser() {
 }
 EOF
           chmod 644 "$pol_file"
-          finding FIXED "Created locked Firefox policy at $pol_file."
+          finding FIXED "Created locked Firefox policy at $pol_file (restart Firefox to apply)."
         fi
       else
         finding INFO "Existing Firefox policy found at $pol_file — review manually for weakened entries."
@@ -3555,11 +3676,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 setup_colors
+detect_os
 
 if [[ $EUID -ne 0 ]]; then
   echo "Please run as root:  sudo bash $0" >&2
   exit 1
 fi
+
+printf '%sSystem:%s %s  |  %sDesktop:%s %s  |  %sDM:%s %s\n' \
+  "$C_BLD" "$C_RST" "$OS_PRETTY" "$C_BLD" "$C_RST" "$DESKTOP" "$C_BLD" "$C_RST" "$DISPLAY_MANAGER"
 
 if [[ "$MODE" == "undo" ]]; then
   run_undo "$UNDO_ID"
