@@ -3,6 +3,7 @@
 #  cp-super-harden.sh — All-in-One CyberPatriot Linux Auditor & Hardener
 #  Targets: Debian 11/12, Ubuntu 20.04/22.04/24.04, Linux Mint 20/21/22
 #  For disposable practice VMs only (do NOT use in official competition rounds).
+#  License: MIT (see LICENSE)
 #
 #  Usage:
 #    sudo bash cp-super-harden.sh                    Interactive menu
