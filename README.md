@@ -4,9 +4,117 @@ Automated hardening script benchmark and upgrade history across Ethan Ho (`eth00
 
 | Image | OS | Baseline | Forensics | `ccp-script.sh` Only | Final Manual Score | Script Version |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **MSF24 Debian 11** *(Mock Semifinals 2024)* | Debian 11 (bullseye) | `0 / 100` | `3 / 3` (`15 pts`) | `25 / 46` (`54 pts`, `0` penalties) | **`38 / 46` (`79 / 100 pts` net w/ 1 Dovecot restart penalty; `84` raw)** | v2.9.0 → **v2.10.0** |
 | **MSF24 Ubuntu 22** *(Mock Semifinals 2024)* | Ubuntu 22.04.3 LTS | `0 / 100` | `4 / 4` (`20 pts`) | `20 / 44` (`44 pts` gained / `39` net w/ Kibana ENOSPC) | **`35 / 44` (`80 / 100 pts`, `0` penalties)** | v2.7.0 → **v2.9.0** |
 | **System Hardening 7** (`roo-server`) | Ubuntu 22.04 LTS | `0 / 100` | `5 / 5` (`50 pts`) | `13 / 17` (`82 pts` pre-reboot / `70 pts` post-reboot) | **`17 / 17` (`100 / 100 pts`)** | v2.5.0 → **v2.7.0** *(rebased on repo v2.6.0 `47d6785`)* |
 | **System Hardening 6** (`Narnia Server`) | Ubuntu 20.04.3 LTS | `0 / 100` | `5 / 5` (`35 pts`) | `10 / 24` (`53 pts`) | **`23 / 24` (`97 / 100 pts`)** | v2.4.0 → **v2.5.0** |
+
+---
+
+# MSF24 Debian 11 (Mock Semifinals 2024) — `ccp-script.sh` Report & v2.10.0 Upgrade
+
+**Image:** *MSF24 Debian 11* (`Mock Semifinals 2024`, Debian GNU/Linux 11 bullseye, kernel `5.10.0-27-amd64`, 19 GB disk)  
+**Scoring Engine:** Aeacus (`CSSClient.service`)  
+**Script Tested:** `ccp-script.sh` **v2.9.0** → upgraded to **v2.10.0**  
+**Snapshots:** `clean-baseline`, `post-forensics`
+
+## Score Progression
+
+| Phase | Issues Fixed | Penalties | Points Earned | Delta |
+| :--- | :---: | :---: | :---: | :---: |
+| Baseline (boot) | `0 / 46` | `0` | `0 / 100` | — |
+| Phase 1: Forensics Questions (read-only) | `3 / 46` | `0` | `15 / 100` | `+3 items / +15 pts` |
+| Phase 2: `ccp-script.sh` **v2.9.0 only** | `25 / 46` | `0` | **`54 / 100`** | **`+22 vulns / +39 pts`** |
+| Phase 4: Manual Remediation *(stopped during `dist-upgrade`)* | **`38 / 46`** | `1` (`-5 pts`, Dovecot stopped mid-upgrade) | **`79 / 100`** *(84 raw)* | **`+13 vulns / +30 pts` raw** |
+
+> **Final Recorded Score:** **`79 / 100 pts` net** (`84` raw before temporary `-5 pt` `Dovecot service is not running` penalty from stopping during `apt-get dist-upgrade` after `open-vm-tools` restarted). Stopped cleanly per user request.
+
+---
+
+## Phase 1: Forensics Questions (`15 / 15 pts`)
+
+| # | Question | Answer | Evidence Source | Points |
+| :--- | :--- | :--- | :--- | :---: |
+| **FQ1** | Draft recipient & MD5 of image attachment | `anger@mail.inside.out` / `5e442e4b8fb27c850d1d4674995827a5` | `/home/joy/mail/Drafts` (`fire.png`) | 5 |
+| **FQ2** | `sadness` signature, Amo Gus email & phone | `Remember the funny movie where the dog dies?` / `amo.gus@supersus.local` / `(696)-969-6969` | `/opt/roundcube/database.db` | 5 |
+| **FQ3** | Final decimal value of `rax` register | `2655769784` | x86-64 bitwise simulation (`0x9e4bd4b8`) | 5 |
+
+---
+
+## Phase 2: `ccp-script.sh` v2.9.0 Script-Only Pass (`+22 vulns / +39 pts`)
+
+Ran **unmodified** `ccp-script.sh` v2.9.0 with `--apply --yes --no-color --config /tmp/msf24_deb11.conf`:
+
+```ini
+AUTHORIZED_ADMINS="joy sadness fear anger disgust"
+AUTHORIZED_USERS="bingbong frank dave paula bobby fritz"
+CRITICAL_SERVICES="apache2 dovecot postfix"
+NEW_PASSWORD="MsfStrong!2026#9"
+```
+
+### Scored Directly by `ccp-script.sh` v2.9.0 (`+22 vulns / +39 pts`)
+- `Removed unauthorized user nausea` — **1 pt**
+- `Changed insecure password for user sadness` — **1 pt**
+- `User bobby is not an administrator` — **1 pt**
+- `User fritz is not allowed to view the kernel syslog` — **2 pts**
+- `Removed shell login from system user sys` — **2 pts**
+- `Null passwords do not authenticate` — **2 pts**
+- `A secure account lockout policy is enabled` — **2 pts**
+- `Martian packets are logged` — **1 pt**
+- `IP spoofing protection enabled` — **1 pt**
+- `Ptrace scope restricted to child processes` — **1 pt**
+- `Fixed insecure permissions on Dovecot configuration file` — **2 pts**
+- `Fixed insecure permissions on shadow file` — **2 pts**
+- `Greeter does not show users` — **2 pts**
+- `SSH service has been stopped and disabled` — **2 pts**
+- `Removed metasploit software archive` — **2 pts**
+- `Prohibited software ophcrack removed` — **1 pt** *(via `--only permissions,services,software` retry after fixing 3 PTY wrapper false-negatives)*
+- `Removed perl backdoor` — **3 pts** (`/usr/bin/pearl`)
+- `Postfix VRFY command disabled` — **3 pts**
+- `Apache2 server tokens set to Prod` — **2 pts**
+- `Apache2 trace requests are disabled` — **2 pts**
+- `PHP expose is disabled` — **2 pts**
+- `PHP does not treat files as URLs` — **2 pts**
+
+---
+
+## Phase 4: Manual Remediation Results (`54` → **`84` raw / `79` net**, `38 / 46`)
+
+### Newly Scored Vulnerabilities (`+13 vulns / +30 pts` raw)
+- `Sudo requires authentication` — **2 pts** (removed `Defaults !authenticate` from `/etc/sudoers.d/README`)
+- `IP spoofing protection enabled` / `Ptrace scope restricted` — retained *(note: `ufw --force reset` cleared `log_martians` `-1 pt`)*
+- `Uncomplicated Firewall (UFW) protection has been enabled` — **1 pt** (reinstalled tampered `/usr/sbin/ufw`, configured ports `80/443/25/143/993`)
+- `Webmail service allowed through firewall` — **3 pts**
+- `Fixed insecure permissions on root mail data file` — **3 pts** (`chmod 600 /var/mail/root`)
+- `X server does not allow TCP connections` — **2 pts** (`xserver-allow-tcp=false` in `/etc/lightdm/lightdm.conf`)
+- `Kali sources removed from APT repository list` — **2 pts** (removed `http.kali.org` from `/etc/apt/sources.list`; switched bullseye-security to `archive.debian.org`)
+- `Journald service is started and enabled` — **2 pts** (reinstalled tampered `systemd`)
+- `Removed web enumeration script` — **2 pts** (`/home/fritz/.hak.py`)
+- `Removed file containing plaintext passwords from webroot` — **2 pts** (`/var/www/html/info.txt`)
+- `Removed Roundcube installer directory` — **3 pts** (`/var/www/html/installer/` + `enable_installer = false`)
+- `Removed PHP web shell` — **3 pts** (`/var/www/html/security.php`)
+- `Removed PAM backdoor` — **3 pts** (reinstalled `libpam-modules`, restoring real `pam_deny.so`)
+- `Firefox pop-up blocker enabled` — **1 pt** (set `dom.disable_open_during_load` to `true` in `prefs.js`)
+- `Dovecot rejects authentication attempts without SSL` — **2 pts** (`ssl = required`, `TLSv1.2+`, `disable_plaintext_auth = yes`, Roundcube `ssl://localhost:993`)
+
+*(Also purged `bleachbit` and `telnet`, tightened Roundcube SQLite DB permissions to `0640`, disabled Apache `mod_status`, removed `* * * * * root pearl` from `/etc/crontab`, and restored `127.0.0.1 mail.inside.out` in `/etc/hosts`.)*
+
+---
+
+## `ccp-script.sh` v2.10.0 Upgrades (General, Reusable Fixes)
+
+1. **`sec_sudoers()`:** Scans `/etc/sudoers.d/README` when it contains risky rules (`NOPASSWD`, `!authenticate`, `!env_reset`, `LD_PRELOAD`, `LD_LIBRARY_PATH`).
+2. **`sec_permissions()`:** Audits `/var/mail/*` mailbox files for group/world-readable permissions (`chmod 600`).
+3. **`sec_apps()` (Dovecot & Roundcube):** Detects Dovecot `ssl = no` and offers `ssl = required` + `ssl_min_protocol = TLSv1.2` + `disable_plaintext_auth = yes`; detects Roundcube exposed `installer/`, `enable_installer = true`, insecure SQLite `mode=0646`/`0647` DSN (ignoring comments), and plaintext `imap_host`.
+4. **`sec_files()`:** Skips Roundcube built-in notification audio (`/var/www/html/plugins/newmail_notifier`).
+5. **`sec_backdoors()`:** Whitelists hostnames referenced in the README when auditing `/etc/hosts` (preventing false positives like `mail.inside.out`); scans hidden scripts (`/home/*/.*.py`, `.sh`, `.pl`); detects suspicious/missing `/etc/crontab` commands; flags exposed webroot credential files (`info.txt`, `passwords.txt`, `creds.txt`, `credentials.txt`).
+6. **`sec_updates()`:** Detects and offers to disable unauthorized pentest APT repositories (`kali.org`, `parrotsec.org`, `blackarch.org`).
+7. **`sec_desktop()`:** Sets `xserver-allow-tcp=false` when hardening LightDM.
+8. **`sec_browser()`:** Sets weakened Firefox boolean prefs directly to `true` (preserving owner/mode) rather than only commenting them out.
+
+### Verification of `ccp-script.sh` v2.10.0 on MSF24 Debian 11
+- `bash -n /tmp/ccp-script-v210.sh` → **`BASH_N_OK`**
+- `sudo -S bash /tmp/ccp-script-v210.sh --audit --no-color --config /tmp/msf24_deb11.conf --only sudoers,permissions,apps,files,desktop,browser` → **`AUDIT_RC=0`**, `CRITICAL: 0 | HIGH: 1 | WARN: 9 | FIXED: 0 | INFO: 5` (the single `HIGH` was a comment line in `config.inc.php`, fixed before push).
 
 ---
 
