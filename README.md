@@ -513,3 +513,9 @@ All 10 bugs/gaps uncovered on Narnia Server were fixed in `ccp-script.sh` **v2.5
   - `Critical Services: SSH HTTP Minecraft`
 - Full audit dropped from `CRITICAL: 125 | HIGH: 33 | WARN: 233` (v2.4.0) to `CRITICAL: 9 | HIGH: 1 | WARN: 10` (v2.5.0), with zero `.bashrc`/`vte-2.91.sh` false positives and clean AppArmor profile parsing (`libreoffice-oopslash libreoffice-soffice`).
 - Post-polish `--only firewall,backdoors` check: **0 UFW warnings** (`25565/tcp` recognized from `minecraft.service`) and **`CRITICAL: 0`** in `sec_backdoors()`.
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
