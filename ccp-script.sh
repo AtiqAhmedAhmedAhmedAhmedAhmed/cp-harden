@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.10.0"
+SCRIPT_VERSION="2.11.0"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -43,6 +43,7 @@ CONFIG_FILE=""
 ONLY_SECTIONS=""
 UNDO_ID=""
 APT_UPDATED=0
+_STAGE_QUIET=0
 OWNED_DB=""
 REBOOT_NEEDED=0
 HAS_SYSTEMD=0
@@ -289,6 +290,7 @@ ask_yes_no() {
 # Backup & Undo Engine
 # -----------------------------------------------------------------------------
 backup_file() {
+  [[ "${_STAGE_QUIET:-0}" -eq 1 ]] && return 0
   local src="$1"
   [[ -e "$src" ]] || return 0
   local rel="${src#/}"
@@ -316,6 +318,7 @@ restore_backup() {
 }
 
 record_created_file() {
+  [[ "${_STAGE_QUIET:-0}" -eq 1 ]] && return 0
   local path="$1"
   printf 'CREATED\t%s\t-\t-\t-\n' "$path" >> "$MANIFEST"
 }
@@ -406,11 +409,14 @@ unit_enabled() {
 }
 
 set_kv_file() {
-  # Usage: set_kv_file FILE KEY SEP VAL  (e.g., set_kv_file /etc/login.defs PASS_MAX_DAYS "\t" 90)
-  local file="$1" key="$2" sep="$3" val="$4"
-  local esc_key esc_rep rc=0
-  esc_key="$(printf '%s' "$key" | sed -E 's/[.[\*^$()+?{|~]/\\&/g')"
-  esc_rep="$(printf '%s%s%s' "$key" "$sep" "$val" | sed -E 's/[\\&~]/\\&/g')"
+  # Usage: set_kv_file FILE KEY SEP VAL [STOP_RE]
+  # Duplicate-key & Match-block safe: replaces first active match before STOP_RE,
+  # comments out later active duplicates, or uncomments first matching directive
+  # (skipping prose comments). Inserts before STOP_RE (or appends) if absent.
+  local file="$1" key="$2" sep="$3" val="$4" stop_re="${5:-}"
+  local esc_key cmt="#" tmp rc=0
+  [[ "$file" == *.ini ]] && cmt=";"
+  esc_key="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]' | sed -E 's/[.[\*^$()+?{|\\]/\\&/g')"
   if [[ -f "$file" ]]; then
     backup_file "$file"
   else
@@ -418,13 +424,48 @@ set_kv_file() {
     record_created_file "$file"
     : > "$file"
   fi
-  if grep -qE "^[[:space:]]*${esc_key}([[:space:]]+|=)" "$file"; then
-    sed -i -E "s~^[[:space:]]*${esc_key}([[:space:]]+|=).*~${esc_rep}~" "$file" || rc=$?
-  elif grep -qE "^#[[:space:]]*${esc_key}([[:space:]]+|=)[[:space:]]*[-A-Za-z0-9_.\"/]+" "$file"; then
-    sed -i -E "0,/^#[[:space:]]*${esc_key}([[:space:]]+|=)[[:space:]]*[-A-Za-z0-9_.\"/]+/s~~${esc_rep}~" "$file" || rc=$?
-  else
-    printf '%s%s%s\n' "$key" "$sep" "$val" >> "$file" || rc=$?
-  fi
+  tmp="$(mktemp)"
+  KEY_RE="$esc_key" NEWLINE="${key}${sep}${val}" STOP_RE="$stop_re" CMT="$cmt" awk '
+    BEGIN {
+      keyre = ENVIRON["KEY_RE"]
+      nl = ENVIRON["NEWLINE"]
+      stopre = tolower(ENVIRON["STOP_RE"])
+      cmt = ENVIRON["CMT"]
+      if (cmt == "") cmt = "#"
+    }
+    { lines[NR] = $0 }
+    END {
+      limit = NR
+      stopline = 0
+      if (stopre != "") {
+        for (i = 1; i <= NR; i++) {
+          if (tolower(lines[i]) ~ stopre) { limit = i - 1; stopline = i; break }
+        }
+      }
+      target = 0; mode = ""
+      active_re = "^[ \t]*" keyre "([ \t]+|[ \t]*=[ \t]*)"
+      comment_re = "^[ \t]*[#;]+[ \t]*" keyre "([ \t]+|[ \t]*=[ \t]*)(yes|no|on|off|true|false|[-0-9]+|\"[^\"]*\"|\x27[^\x27]*\x27|/[^ \t]+)[ \t]*$"
+      for (i = 1; i <= limit; i++) {
+        if (tolower(lines[i]) ~ active_re) { target = i; mode = "active"; break }
+      }
+      if (!target) {
+        for (i = 1; i <= limit; i++) {
+          if (tolower(lines[i]) ~ comment_re) { target = i; mode = "comment"; break }
+        }
+      }
+      for (i = 1; i <= NR; i++) {
+        if (!target && stopline && i == stopline) print nl
+        if (i == target) { print nl; continue }
+        if (mode == "active" && i > target && i <= limit && tolower(lines[i]) ~ active_re) {
+          print cmt " DISABLED-BY-CCP (duplicate): " lines[i]
+          continue
+        }
+        print lines[i]
+      }
+      if (!target && !stopline) print nl
+    }
+  ' "$file" > "$tmp" && cat "$tmp" > "$file" || rc=$?
+  rm -f "$tmp"
   return "$rc"
 }
 
@@ -2481,21 +2522,26 @@ sec_ssh() {
   done
 
   if ask_yes_no "Harden /etc/ssh/sshd_config directly (${#directives[@]} directives) & clean conflicting drop-ins?"; then
-    backup_file "$conf"
-    local d k v tmp
+    local d k v tmp_conf
+    tmp_conf="$(mktemp)"
+    cp -a "$conf" "$tmp_conf"
+    _STAGE_QUIET=1
     for d in "${directives[@]}"; do
       k="${d%% *}"; v="${d#* }"
-      if grep -qiE "^[[:space:]]*${k}[[:space:]]+" "$conf"; then
-        sed -i -E "s|^[[:space:]]*${k}[[:space:]]+.*|${k} ${v}|I" "$conf"
-      elif grep -qiE "^[[:space:]]*match[[:space:]]+" "$conf"; then
-        # Insert global directives BEFORE first Match block
-        tmp="$(mktemp)"
-        awk -v line="${k} ${v}" 'BEGIN{ins=0} !ins && tolower($0) ~ /^[[:space:]]*match[[:space:]]+/ {print line; ins=1} {print}' "$conf" > "$tmp" && cat "$tmp" > "$conf"
-        rm -f "$tmp"
-      else
-        printf '%s %s\n' "$k" "$v" >> "$conf"
-      fi
+      set_kv_file "$tmp_conf" "$k" " " "$v" '^[[:space:]]*match[[:space:]]+'
     done
+    _STAGE_QUIET=0
+
+    install -d -m 0755 -o root -g root /run/sshd 2>/dev/null || true
+    if /usr/sbin/sshd -t -f "$tmp_conf" >/dev/null 2>&1; then
+      backup_file "$conf"
+      cat "$tmp_conf" > "$conf"
+      rm -f "$tmp_conf"
+    else
+      rm -f "$tmp_conf"
+      finding CRITICAL "Staged sshd_config failed sshd -t — /etc/ssh/sshd_config left untouched!"
+      return 0
+    fi
 
     # Comment out conflicting managed directives in sshd_config.d/*.conf
     if [[ -d /etc/ssh/sshd_config.d ]]; then
@@ -2883,17 +2929,27 @@ PYALIAS
     if grep -qiE '^[[:space:]]*(guest ok[[:space:]]*=[[:space:]]*yes|public[[:space:]]*=[[:space:]]*yes|map to guest[[:space:]]*=[[:space:]]*bad user|min protocol[[:space:]]*=[[:space:]]*(LANMAN1|LANMAN2|NT1|CORE))' /etc/samba/smb.conf; then
       finding HIGH "Samba (/etc/samba/smb.conf) allows guest/public access or deprecated SMB1/LANMAN protocol!"
       if ask_yes_no "Harden /etc/samba/smb.conf (restrict anonymous=2, map to guest=never, SMB2, disable guest shares)?"; then
-        backup_file /etc/samba/smb.conf
-        sed -i -E '/^[[:space:]]*min protocol[[:space:]]*=[[:space:]]*(LANMAN1|LANMAN2|NT1|CORE)/Id' /etc/samba/smb.conf
-        set_ini_key /etc/samba/smb.conf global "restrict anonymous" "2"
-        set_ini_key /etc/samba/smb.conf global "map to guest" "never"
-        set_ini_key /etc/samba/smb.conf global "usershare allow guests" "no"
-        set_ini_key /etc/samba/smb.conf global "server min protocol" "SMB2"
-        set_ini_key /etc/samba/smb.conf global "client min protocol" "SMB2"
-        sed -i -E 's/^[[:space:]]*(guest ok|public)[[:space:]]*=[[:space:]]*yes/\t\1 = no/I' /etc/samba/smb.conf
-        if command -v testparm >/dev/null 2>&1 && testparm -s >/dev/null 2>&1; then
+        local _tmp_smb
+        _tmp_smb="$(mktemp)"
+        cp -a /etc/samba/smb.conf "$_tmp_smb"
+        _STAGE_QUIET=1
+        sed -i -E '/^[[:space:]]*min protocol[[:space:]]*=[[:space:]]*(LANMAN1|LANMAN2|NT1|CORE)/Id' "$_tmp_smb"
+        set_ini_key "$_tmp_smb" global "restrict anonymous" "2"
+        set_ini_key "$_tmp_smb" global "map to guest" "never"
+        set_ini_key "$_tmp_smb" global "usershare allow guests" "no"
+        set_ini_key "$_tmp_smb" global "server min protocol" "SMB2"
+        set_ini_key "$_tmp_smb" global "client min protocol" "SMB2"
+        sed -i -E 's/^[[:space:]]*(guest ok|public)[[:space:]]*=[[:space:]]*yes/\t\1 = no/I' "$_tmp_smb"
+        _STAGE_QUIET=0
+        if ! command -v testparm >/dev/null 2>&1 || testparm -s "$_tmp_smb" >/dev/null 2>&1; then
+          backup_file /etc/samba/smb.conf
+          cat "$_tmp_smb" > /etc/samba/smb.conf
+          rm -f "$_tmp_smb"
           restart_or_rollback smbd /etc/samba/smb.conf
           finding FIXED "Hardened Samba."
+        else
+          rm -f "$_tmp_smb"
+          finding CRITICAL "testparm failed on staged smb.conf — /etc/samba/smb.conf left untouched!"
         fi
       fi
     fi
@@ -2901,14 +2957,21 @@ PYALIAS
     if ! grep -qiE '^[[:space:]]*smb encrypt[[:space:]]*=[[:space:]]*(required|mandatory)' /etc/samba/smb.conf; then
       finding WARN "Samba (/etc/samba/smb.conf) does not require SMB encryption (smb encrypt = required)."
       if ask_yes_no "Require SMB encryption (smb encrypt = required) in /etc/samba/smb.conf?"; then
-        backup_file /etc/samba/smb.conf
-        set_ini_key /etc/samba/smb.conf global "smb encrypt" "required"
-        if command -v testparm >/dev/null 2>&1 && testparm -s >/dev/null 2>&1; then
+        local _tmp_smb
+        _tmp_smb="$(mktemp)"
+        cp -a /etc/samba/smb.conf "$_tmp_smb"
+        _STAGE_QUIET=1
+        set_ini_key "$_tmp_smb" global "smb encrypt" "required"
+        _STAGE_QUIET=0
+        if ! command -v testparm >/dev/null 2>&1 || testparm -s "$_tmp_smb" >/dev/null 2>&1; then
+          backup_file /etc/samba/smb.conf
+          cat "$_tmp_smb" > /etc/samba/smb.conf
+          rm -f "$_tmp_smb"
           restart_or_rollback smbd /etc/samba/smb.conf
           finding FIXED "Enabled required SMB encryption in Samba."
         else
-          restore_backup /etc/samba/smb.conf
-          finding CRITICAL "testparm failed after setting smb encrypt — rolled back!"
+          rm -f "$_tmp_smb"
+          finding CRITICAL "testparm failed on staged smb.conf — /etc/samba/smb.conf left untouched!"
         fi
       fi
     fi
@@ -2921,7 +2984,6 @@ PYALIAS
     if [[ -n "$_bad_shares" ]]; then
       finding CRITICAL "Samba share(s) expose sensitive system root path (/, /etc, or /root): $_bad_shares"
       if ask_yes_no "Remove dangerous Samba share section(s) [$_bad_shares] from /etc/samba/smb.conf?" destructive; then
-        backup_file /etc/samba/smb.conf
         local _tmp_smb
         _tmp_smb="$(mktemp)"
         awk -v bad=" $_bad_shares " '
@@ -2932,14 +2994,16 @@ PYALIAS
           }
           skip { next }
           { print }
-        ' /etc/samba/smb.conf > "$_tmp_smb" && cat "$_tmp_smb" > /etc/samba/smb.conf
-        rm -f "$_tmp_smb"
-        if command -v testparm >/dev/null 2>&1 && testparm -s >/dev/null 2>&1; then
+        ' /etc/samba/smb.conf > "$_tmp_smb"
+        if ! command -v testparm >/dev/null 2>&1 || testparm -s "$_tmp_smb" >/dev/null 2>&1; then
+          backup_file /etc/samba/smb.conf
+          cat "$_tmp_smb" > /etc/samba/smb.conf
+          rm -f "$_tmp_smb"
           restart_or_rollback smbd /etc/samba/smb.conf
           finding FIXED "Removed dangerous Samba share(s): $_bad_shares"
         else
-          restore_backup /etc/samba/smb.conf
-          finding CRITICAL "testparm failed after share removal — rolled back!"
+          rm -f "$_tmp_smb"
+          finding CRITICAL "testparm failed on staged smb.conf — /etc/samba/smb.conf left untouched!"
         fi
       fi
     fi
@@ -2949,6 +3013,9 @@ PYALIAS
         [[ -z "$smbu" ]] && continue
         if [[ -n "$AUTHORIZED_ADMINS" ]] && ! in_list "$smbu" "$AUTHORIZED_ADMINS $AUTHORIZED_USERS"; then
           finding HIGH "Unauthorized Samba user in pdbedit: $smbu"
+          if command -v smbpasswd >/dev/null 2>&1 && ask_yes_no "Remove unauthorized Samba user '$smbu' (smbpasswd -x)?" destructive; then
+            smbpasswd -x "$smbu" >/dev/null 2>&1 && finding FIXED "Removed unauthorized Samba user: $smbu"
+          fi
         fi
       done < <(pdbedit -L 2>/dev/null || true)
     fi
@@ -4605,7 +4672,7 @@ sec_browser() {
           local _pg _pm
           _pg="$(stat -c '%G' "$pf" 2>/dev/null || echo "")"
           _pm="$(stat -c '%a' "$pf" 2>/dev/null || echo "")"
-          sed -i -E "s/((user_pref|pref|lockPref|defaultPref|sticky_pref)\(\"${scored_prefs}\",[[:space:]]*)false(\))/\1true\3/g" "$pf"
+          sed -i -E "s/((user_pref|pref|lockPref|defaultPref|sticky_pref)\(\"${scored_prefs}\",[[:space:]]*)false\)/\1true)/g" "$pf"
           [[ -n "$powner" && -n "$_pg" ]] && chown "$powner:$_pg" "$pf" 2>/dev/null || true
           [[ -n "$_pm" ]] && chmod "$_pm" "$pf" 2>/dev/null || true
           finding FIXED "Set weakened prefs to true in $pf."
@@ -4801,49 +4868,55 @@ show_help() {
 # -----------------------------------------------------------------------------
 # Main Entrypoint
 # -----------------------------------------------------------------------------
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --audit)     MODE="audit"; shift ;;
-    --apply)     MODE="apply"; shift ;;
-    --yes|-y)    ASSUME_YES=1; shift ;;
-    --no-color)  NO_COLOR=1; shift ;;
-    --readme)    README_ARG="${2:-}"; shift 2 ;;
-    --config)    CONFIG_FILE="${2:-}"; shift 2 ;;
-    --only)      ONLY_SECTIONS="${2:-}"; shift 2 ;;
-    --undo)      MODE="undo"; UNDO_ID="${2:-}"; shift 2 ;;
-    --list)
-      for entry in "${SECTIONS[@]}"; do
-        IFS='|' read -r id title _ <<< "$entry"
-        printf '  %-12s %s\n' "$id" "$title"
-      done
-      exit 0
-      ;;
-    --help|-h)   show_help ;;
-    *)           echo "Unknown option: $1 (try --help)" >&2; exit 1 ;;
-  esac
-done
+main() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --audit)     MODE="audit"; shift ;;
+      --apply)     MODE="apply"; shift ;;
+      --yes|-y)    ASSUME_YES=1; shift ;;
+      --no-color)  NO_COLOR=1; shift ;;
+      --readme)    README_ARG="${2:-}"; shift 2 ;;
+      --config)    CONFIG_FILE="${2:-}"; shift 2 ;;
+      --only)      ONLY_SECTIONS="${2:-}"; shift 2 ;;
+      --undo)      MODE="undo"; UNDO_ID="${2:-}"; shift 2 ;;
+      --list)
+        for entry in "${SECTIONS[@]}"; do
+          IFS='|' read -r id title _ <<< "$entry"
+          printf '  %-12s %s\n' "$id" "$title"
+        done
+        exit 0
+        ;;
+      --help|-h)   show_help ;;
+      *)           echo "Unknown option: $1 (try --help)" >&2; exit 1 ;;
+    esac
+  done
 
-setup_colors
-detect_os
+  setup_colors
+  detect_os
 
-if [[ $EUID -ne 0 ]]; then
-  echo "Please run as root:  sudo bash $0" >&2
-  exit 1
+  if [[ $EUID -ne 0 ]]; then
+    echo "Please run as root:  sudo bash $0" >&2
+    exit 1
+  fi
+
+  printf '%sSystem:%s %s  |  %sDesktop:%s %s  |  %sDM:%s %s\n' \
+    "$C_BLD" "$C_RST" "$OS_PRETTY" "$C_BLD" "$C_RST" "$DESKTOP" "$C_BLD" "$C_RST" "$DISPLAY_MANAGER"
+
+  if [[ "$MODE" == "undo" ]]; then
+    run_undo "$UNDO_ID"
+  fi
+
+  init_workdir
+
+  if [[ -z "$MODE" ]]; then
+    interactive_menu
+  fi
+
+  discover_readme
+  confirm_scenario_inputs
+  run_sections
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
 fi
-
-printf '%sSystem:%s %s  |  %sDesktop:%s %s  |  %sDM:%s %s\n' \
-  "$C_BLD" "$C_RST" "$OS_PRETTY" "$C_BLD" "$C_RST" "$DESKTOP" "$C_BLD" "$C_RST" "$DISPLAY_MANAGER"
-
-if [[ "$MODE" == "undo" ]]; then
-  run_undo "$UNDO_ID"
-fi
-
-init_workdir
-
-if [[ -z "$MODE" ]]; then
-  interactive_menu
-fi
-
-discover_readme
-confirm_scenario_inputs
-run_sections
