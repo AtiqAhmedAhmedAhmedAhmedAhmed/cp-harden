@@ -4026,7 +4026,7 @@ sec_backdoors() {
       finding HIGH "Non-standard /etc/hosts entry (possible hijack): $hline"
       if ask_yes_no "Comment out this /etc/hosts line?" destructive; then
         backup_file /etc/hosts
-        awk -v target="$hline" '{ if ($0 == target) print "# DISABLED-BY-CCP: " $0; else print }' /etc/hosts > /etc/hosts.tmp && mv /etc/hosts.tmp /etc/hosts
+        awk -v target="$hline" '{ if ($0 == target) print "# DISABLED-BY-CCP: " $0; else print }' /etc/hosts > /etc/hosts.tmp && cat /etc/hosts.tmp > /etc/hosts && rm -f /etc/hosts.tmp
         finding FIXED "Commented out /etc/hosts line."
       fi
     fi
@@ -4098,7 +4098,7 @@ sec_backdoors() {
         if ask_yes_no "Comment out suspicious /etc/crontab line?" destructive; then
           command -v chattr >/dev/null 2>&1 && chattr -ia /etc/crontab 2>/dev/null || true
           backup_file /etc/crontab
-          awk -v target="$_cbline" '{ if ($0 == target) print "# DISABLED-BY-CCP: " $0; else print }' /etc/crontab > /etc/crontab.tmp && mv /etc/crontab.tmp /etc/crontab
+          awk -v target="$_cbline" '{ if ($0 == target) print "# DISABLED-BY-CCP: " $0; else print }' /etc/crontab > /etc/crontab.tmp && cat /etc/crontab.tmp > /etc/crontab && rm -f /etc/crontab.tmp
           finding FIXED "Commented out suspicious /etc/crontab line."
         fi
       fi
