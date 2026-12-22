@@ -17,9 +17,9 @@ echo "=== Planting synthetic vulnerabilities ==="
 useradd -m -s /bin/bash alice
 useradd -m -s /bin/bash bob
 useradd -m -s /bin/bash badguy
-echo "alice:TestStrong!2026#9" | chpasswd
-echo "bob:TestStrong!2026#9" | chpasswd
-echo "badguy:weakpass" | chpasswd
+echo "alice:TestStrong!2026#9" | chpasswd -c SHA512 || true
+echo "bob:TestStrong!2026#9" | chpasswd -c SHA512 || true
+echo "badguy:weakpass" | chpasswd -c SHA512 || true
 usermod -aG sudo alice
 usermod -aG sudo,adm bob
 # UID-0 alias
@@ -153,7 +153,7 @@ mkdir -p /opt/aeacus/assets
 printf '<html><body><a href="http://mail.inside.out">mail</a></body></html>\n' > /opt/aeacus/assets/ReadMe.html
 
 # 10. LightDM & Firefox prefs.js
-mkdir -p /etc/lightdm /home/bob/.mozilla/firefox/test.default-esr
+mkdir -p /etc/lightdm /etc/firefox /home/bob/.mozilla/firefox/test.default-esr
 cat > /etc/lightdm/lightdm.conf <<'EOF'
 [Seat:*]
 allow-guest=true
