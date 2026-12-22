@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.6.0"
+SCRIPT_VERSION="2.7.0"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -400,8 +400,9 @@ unit_enabled() {
 set_kv_file() {
   # Usage: set_kv_file FILE KEY SEP VAL  (e.g., set_kv_file /etc/login.defs PASS_MAX_DAYS "\t" 90)
   local file="$1" key="$2" sep="$3" val="$4"
-  local esc_key
-  esc_key="$(printf '%s' "$key" | sed -E 's/[.[\*^$()+?{|]/\\&/g')"
+  local esc_key esc_rep rc=0
+  esc_key="$(printf '%s' "$key" | sed -E 's/[.[\*^$()+?{|~]/\\&/g')"
+  esc_rep="$(printf '%s%s%s' "$key" "$sep" "$val" | sed -E 's/[\\&~]/\\&/g')"
   if [[ -f "$file" ]]; then
     backup_file "$file"
   else
@@ -410,12 +411,13 @@ set_kv_file() {
     : > "$file"
   fi
   if grep -qE "^[[:space:]]*${esc_key}([[:space:]]+|=)" "$file"; then
-    sed -i -E "s|^[[:space:]]*${esc_key}([[:space:]]+|=).*|${key}${sep}${val}|" "$file"
+    sed -i -E "s~^[[:space:]]*${esc_key}([[:space:]]+|=).*~${esc_rep}~" "$file" || rc=$?
   elif grep -qE "^#[[:space:]]*${esc_key}([[:space:]]+|=)[[:space:]]*[-A-Za-z0-9_.\"/]+" "$file"; then
-    sed -i -E "0,/^#[[:space:]]*${esc_key}([[:space:]]+|=)[[:space:]]*[-A-Za-z0-9_.\"/]+/s||${key}${sep}${val}|" "$file"
+    sed -i -E "0,/^#[[:space:]]*${esc_key}([[:space:]]+|=)[[:space:]]*[-A-Za-z0-9_.\"/]+/s~~${esc_rep}~" "$file" || rc=$?
   else
-    printf '%s%s%s\n' "$key" "$sep" "$val" >> "$file"
+    printf '%s%s%s\n' "$key" "$sep" "$val" >> "$file" || rc=$?
   fi
+  return "$rc"
 }
 
 set_ini_key() {
@@ -469,19 +471,25 @@ password_is_strong() {
   [[ ${#p} -ge 12 && "$p" =~ $re_up && "$p" =~ $re_lo && "$p" =~ $re_num && "$p" =~ $re_sym ]]
 }
 
-check_auth_file_immutable() {
+check_files_immutable() {
   command -v lsattr >/dev/null 2>&1 || return 0
+  local label="${1:-System}"
+  shift || true
   local af attrs
-  for af in /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/login.defs; do
+  for af in "$@"; do
     [[ -f "$af" ]] || continue
     attrs="$(lsattr -d "$af" 2>/dev/null | awk '{print $1}' || true)"
     if [[ "$attrs" == *i* || "$attrs" == *a* ]]; then
-      finding CRITICAL "Auth file $af has immutable/append-only attribute ($attrs)! Check /etc/crontab for user-spam bots too."
+      finding CRITICAL "${label} file $af has immutable/append-only attribute ($attrs)!"
       if ask_yes_no "Clear immutable/append-only flag on $af (chattr -ia $af)?" destructive; then
         chattr -ia "$af" 2>/dev/null && finding FIXED "Cleared immutable/append-only flag on $af." || finding WARN "Failed to clear immutable flag on $af."
       fi
     fi
   done
+}
+
+check_auth_file_immutable() {
+  check_files_immutable "Auth" /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/login.defs
 }
 
 delete_user_keep_home() {
@@ -629,10 +637,10 @@ STOPWORDS = {
 }
 
 USER_RE = re.compile(r"^([a-zA-Z_][a-zA-Z0-9._-]{0,31})(?::\S+)?(?:\s+\([^)]{1,30}\))?$")
-ADMIN_HDR_RE = re.compile(r"^authorized\s+administrators?(?:\s*:\s*(.*))?$", re.I)
-USER_HDR_RE = re.compile(r"^authorized\s+users?(?:\s*:\s*(.*))?$", re.I)
-SVC_HDR_RE = re.compile(r"^critical\s+services?(?:\s*:\s*(.*))?$", re.I)
-PROHIB_HDR_RE = re.compile(r"^prohibited\s+(?:software|packages|programs)(?:\s*:\s*(.*))?$", re.I)
+ADMIN_HDR_RE = re.compile(r"^authorized\s+administrators?(?:\s*\([^)]*\))?(?:\s*:\s*(.*))?$", re.I)
+USER_HDR_RE = re.compile(r"^authorized\s+users?(?:\s*\([^)]*\))?(?:\s*:\s*(.*))?$", re.I)
+SVC_HDR_RE = re.compile(r"^critical\s+services?(?:\s*\([^)]*\))?(?:\s*:\s*(.*))?$", re.I)
+PROHIB_HDR_RE = re.compile(r"^prohibited\s+(?:software|packages|programs)(?:\s*\([^)]*\))?(?:\s*:\s*(.*))?$", re.I)
 SUBHDR_KEEP_RE = re.compile(r"(user\s*:\s*password|where\s+applicable|credentials)", re.I)
 OTHER_HDR_RE = re.compile(
     r"^(competition\s+guidelines|scenario|forensics|reminders|notes|warning|disclaimer|copyright)\b",
@@ -1731,10 +1739,29 @@ configure_lockout() {
   ask_yes_no "Configure account lockout (deny=5, unlock_time=900)? Test 'su - <user>' in a NEW terminal after!" destructive || return 0
 
   if find_pam_module pam_faillock.so; then
-    if ! awk '/^[[:space:]]*auth[[:space:]]/{if(prev ~ /\[success=1 default=ignore\][[:space:]]+pam_unix\.so/ && $0 ~ /requisite[[:space:]]+pam_deny\.so/) ok=1; prev=$0} END{exit !ok}' "$ca"; then
+    local _fl_layout=""
+    _fl_layout="$(awk '
+      /^[[:space:]]*auth[[:space:]]+/ {
+        idx++
+        lines[idx]=$0
+        if ($0 ~ /\[success=[0-9]+[[:space:]]+default=ignore\][[:space:]]+pam_unix\.so/) u=idx
+        if ($0 ~ /requisite[[:space:]]+pam_deny\.so/ && u>0 && d==0) d=idx
+      }
+      END {
+        if (u>0 && d>u) {
+          ok=1
+          for (i=u; i<d; i++) {
+            if (lines[i] !~ /\[success=[0-9]+[[:space:]]+default=ignore\]/) ok=0
+          }
+          if (ok) print u ":" d
+        }
+      }
+    ' "$ca")"
+    if [[ -z "$_fl_layout" ]]; then
       finding WARN "$ca does not match standard Debian/Ubuntu layout — configure pam_faillock manually."
       return 0
     fi
+    local _fl_start="${_fl_layout%%:*}" _fl_deny="${_fl_layout##*:}"
     backup_file "$ca"
     backup_file "$cacct"
     set_kv_file /etc/security/faillock.conf deny " = " 5
@@ -1743,17 +1770,25 @@ configure_lockout() {
 
     local tmp
     tmp="$(mktemp)"
-    awk '
-      /^[[:space:]]*auth[[:space:]]+\[success=1 default=ignore\][[:space:]]+pam_unix\.so/ && !done {
-        print "auth\trequisite\t\t\tpam_faillock.so preauth"
-        sub(/\[success=1 default=ignore\]/, "[success=2 default=ignore]"); print
-        print "auth\t[default=die]\t\t\tpam_faillock.so authfail"
-        done=1; want=1; next
-      }
-      want && /^[[:space:]]*auth[[:space:]]+requisite[[:space:]]+pam_deny\.so/ {
-        print
-        print "auth\toptional\t\t\tpam_faillock.so authsucc"
-        want=0; next
+    awk -v s="$_fl_start" -v d="$_fl_deny" '
+      /^[[:space:]]*auth[[:space:]]+/ {
+        idx++
+        if (idx == s) {
+          print "auth\trequisite\t\t\tpam_faillock.so preauth"
+        }
+        if (idx >= s && idx < d) {
+          if (match($0, /success=[0-9]+/)) {
+            n = substr($0, RSTART+8, RLENGTH-8) + 1
+            $0 = substr($0, 1, RSTART-1) "success=" n substr($0, RSTART+RLENGTH)
+          }
+          print; next
+        }
+        if (idx == d) {
+          print "auth\t[default=die]\t\t\tpam_faillock.so authfail"
+          print
+          print "auth\toptional\t\t\tpam_faillock.so authsucc"
+          next
+        }
       }
       { print }
     ' "$ca" > "$tmp" && cat "$tmp" > "$ca"
@@ -2000,6 +2035,8 @@ sec_sudoers() {
     ensure_pkg sudo || return 0
   fi
 
+  check_files_immutable "Sudoers" /etc/sudoers
+
   local files=(/etc/sudoers) f
   if [[ -d /etc/sudoers.d ]]; then
     for f in /etc/sudoers.d/*; do
@@ -2171,11 +2208,26 @@ sec_permissions() {
     fi
   fi
 
-  # World-writable directories missing sticky bit
+  # World-writable system directories (must be 0755, NOT sticky 1777)
+  local ww_sysdirs=()
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && ww_sysdirs+=("$f")
+  done < <(find /usr /lib /lib64 /bin /sbin /etc /boot /opt /srv -xdev -maxdepth 3 -type d -perm -0002 2>/dev/null | head -n 40 || true)
+  if (( ${#ww_sysdirs[@]} > 0 )); then
+    for f in "${ww_sysdirs[@]}"; do
+      finding CRITICAL "World-writable system directory: $f (should be 0755, not world-writable/sticky)"
+    done
+    if ask_yes_no "Restore safe permissions (chmod 755) on ${#ww_sysdirs[@]} world-writable system dir(s)?" destructive; then
+      for f in "${ww_sysdirs[@]}"; do chmod 755 "$f" 2>/dev/null || true; done
+      finding FIXED "Restored chmod 755 on ${#ww_sysdirs[@]} system dir(s)."
+    fi
+  fi
+
+  # World-writable non-system directories missing sticky bit
   local ww_dirs=()
   while IFS= read -r f; do
     [[ -n "$f" ]] && ww_dirs+=("$f")
-  done < <(find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /snap -o -ipath '*cyberpatriot*' \) -prune -o -type d -perm -0002 ! -perm -1000 -print 2>/dev/null | head -n 40 || true)
+  done < <(find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /snap -o -path /usr -o -path /lib -o -path /lib64 -o -path /bin -o -path /sbin -o -path /etc -o -path /boot -o -path /opt -o -path /srv -o -ipath '*cyberpatriot*' \) -prune -o -type d -perm -0002 ! -perm -1000 -print 2>/dev/null | head -n 40 || true)
   if (( ${#ww_dirs[@]} > 0 )); then
     for f in "${ww_dirs[@]}"; do
       finding HIGH "World-writable directory missing sticky bit: $f"
@@ -2202,7 +2254,7 @@ sec_permissions() {
   # Dangerous Linux file capabilities (with setcap -r remediation)
   if command -v getcap >/dev/null 2>&1; then
     local cap cap_path
-    local re_cap_safe='/(ping|ping6|mtr-packet|gst-ptp-helper|arping|clockdiff|rlogin|dumpcap|fping|traceroute6\.iputils|gnome-keyring-daemon|newuidmap|newgidmap)[[:space:]]'
+    local re_cap_safe='/(ping|ping6|mtr-packet|gst-ptp-helper|snap-confine|arping|clockdiff|rlogin|dumpcap|fping|traceroute6\.iputils|gnome-keyring-daemon|newuidmap|newgidmap)[[:space:]]'
     local re_cap_danger='cap_(setuid|setgid|dac_override|dac_read_search|sys_admin|sys_ptrace|chown|fowner)'
     local re_cap_bin='(^|/)(python[0-9.]*|perl[0-9.]*|bash|sh|dash|vim|tar|find)([[:space:]]|$)'
     while IFS= read -r cap; do
@@ -2354,6 +2406,7 @@ sec_ssh() {
 
   local conf="/etc/ssh/sshd_config"
   [[ -f "$conf" ]] || return 0
+  check_files_immutable "SSH" "$conf"
 
   if ! is_critical_service ssh; then
     if unit_active ssh || unit_active sshd || unit_enabled ssh || unit_enabled sshd; then
@@ -2370,9 +2423,11 @@ sec_ssh() {
   local directives=(
     "Protocol 2"
     "PermitRootLogin no"
+    "PubkeyAuthentication yes"
     "PermitEmptyPasswords no"
     "HostbasedAuthentication no"
     "IgnoreRhosts yes"
+    "IgnoreUserKnownHosts yes"
     "X11Forwarding no"
     "MaxAuthTries 4"
     "LoginGraceTime 60"
@@ -2387,7 +2442,15 @@ sec_ssh() {
     "Banner /etc/issue.net"
   )
 
-  if ask_yes_no "Harden /etc/ssh/sshd_config directly (16 directives) & clean conflicting drop-ins?"; then
+  if grep -qiE '^[[:space:]]*PasswordAuthentication[[:space:]]+yes\b' "$conf" 2>/dev/null; then
+    finding INFO "PasswordAuthentication is currently 'yes' in $conf — set to 'no' ONLY if README mandates key-only SSH (after testing key login)."
+  fi
+  local _rk
+  for _rk in /root/*.pub; do
+    [[ -f "$_rk" ]] && finding INFO "Public key found in /root: $_rk — check README to see if it should be installed in a user's authorized_keys."
+  done
+
+  if ask_yes_no "Harden /etc/ssh/sshd_config directly (${#directives[@]} directives) & clean conflicting drop-ins?"; then
     backup_file "$conf"
     local d k v tmp
     for d in "${directives[@]}"; do
@@ -2869,6 +2932,7 @@ PYALIAS
 # -----------------------------------------------------------------------------
 sec_kernel() {
   banner "9. Kernel & Network Hardening (34 sysctl keys & core dumps)"
+  check_files_immutable "Sysctl" /etc/sysctl.conf /etc/sysctl.d/*.conf
 
   local sysctl_kv=(
     "net.ipv4.tcp_syncookies=1"
@@ -2892,7 +2956,7 @@ sec_kernel() {
     "net.ipv6.conf.all.accept_source_route=0"
     "net.ipv6.conf.default.accept_source_route=0"
     "kernel.randomize_va_space=2"
-    "kernel.kptr_restrict=2"
+    "kernel.kptr_restrict=1"
     "kernel.dmesg_restrict=1"
     "kernel.yama.ptrace_scope=1"
     "kernel.sysrq=0"
@@ -2961,15 +3025,16 @@ sec_kernel() {
 
     sysctl --system >/dev/null 2>&1 || true
 
-    # Persist high-priority overrides in /etc/sysctl.d/99-ccp-hardening.conf (overrides 50-coredump.conf etc.)
+    # Persist ALL hardened sysctl keys in /etc/sysctl.d/99-ccp-hardening.conf (overrides vendor drop-ins on reboot)
     local _sc99="/etc/sysctl.d/99-ccp-hardening.conf"
     [[ -f "$_sc99" ]] && backup_file "$_sc99" || record_created_file "$_sc99"
-    cat > "$_sc99" <<'EOF'
-# Managed by cp-super-harden.sh
-fs.suid_dumpable = 0
-net.ipv4.conf.all.send_redirects = 0
-net.ipv4.conf.default.send_redirects = 0
-EOF
+    {
+      echo "# Managed by cp-super-harden.sh"
+      for item in "${sysctl_kv[@]}"; do
+        k="${item%%=*}"; v="${item#*=}"
+        printf '%s = %s\n' "$k" "$v"
+      done
+    } > "$_sc99"
     local _sr_if
     for _sr_if in /proc/sys/net/ipv4/conf/*/send_redirects; do
       [[ -e "$_sr_if" ]] || continue
@@ -3228,6 +3293,27 @@ sec_files() {
     finding INFO "No prohibited media/torrent files found."
   fi
 
+  # Office macro-enabled documents (common phishing/dropper vector)
+  local macros=()
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && macros+=("$f")
+  done < <(find "${roots[@]}" -xdev \
+    \( -name '.cache' -o -name '.mozilla' -o -name '.config' -o -name '.local' \
+       -o -name '.thunderbird' -o -path "$WORK_DIR/*" -o -path '/srv/ftp' -o -path '/var/ftp' -o -ipath '*cyberpatriot*' \) -prune -o \
+    -type f \( -iname '*.xlsm' -o -iname '*.docm' -o -iname '*.pptm' \) -print 2>/dev/null || true)
+  if (( ${#macros[@]} > 0 )); then
+    for f in "${macros[@]}"; do
+      finding HIGH "Macro-enabled Office document (check for forensics first — possible malware dropper!): $f"
+    done
+    if ask_yes_no "Delete listed ${#macros[@]} macro-enabled Office file(s) (backed up first)?" destructive; then
+      for f in "${macros[@]}"; do
+        backup_file "$f"
+        rm -f -- "$f"
+      done
+      finding FIXED "Removed ${#macros[@]} macro-enabled Office file(s)."
+    fi
+  fi
+
   # Suspicious captures, password dumps, wordlists
   local sens=()
   while IFS= read -r f; do
@@ -3252,6 +3338,7 @@ sec_files() {
 # -----------------------------------------------------------------------------
 sec_backdoors() {
   banner "12. Deep Persistence, Webshells & Backdoor Hunter"
+  check_files_immutable "System" /etc/crontab /etc/hosts
   build_owned_db
 
   local re_susp='(\bnc\b|nc\.traditional|\bncat\b|\bnetcat\b|\bsocat\b|/dev/tcp/|/dev/udp/|bash -i|sh -i|python.*pty\.spawn|python.* -c |perl.* -e |php.* -r |ruby.* -e |(curl|wget).*\|.*(ba)?sh|base64[[:space:]]+(-d|--decode)|chmod[[:space:]]+(\+s|4755)|mkfifo|xmrig|minerd|cryptonight|/tmp/\.[a-zA-Z0-9]|/dev/shm/)'
@@ -3594,18 +3681,34 @@ sec_backdoors() {
     fi
   done
 
-  # 8b. Unpackaged regular files in /usr/bin & /usr/sbin (fast comm -23 against owned DB)
+  # 8b. Unpackaged regular files in /usr/bin, /usr/sbin & /usr/lib (plus non-ELF .so files)
   build_owned_db
   local _ubf
   while IFS= read -r _ubf; do
     [[ -z "$_ubf" || "$_ubf" =~ $SCORING_REGEX ]] && continue
-    finding CRITICAL "Unpackaged file in system binary dir: $_ubf (possible exploit/PoC/backdoor)"
+    finding CRITICAL "Unpackaged file in system dir: $_ubf (possible exploit/PoC/backdoor)"
     if ask_yes_no "Remove unpackaged file $_ubf (backed up first)?" destructive; then
       command -v chattr >/dev/null 2>&1 && chattr -ia "$_ubf" 2>/dev/null || true
       backup_file "$_ubf"
       rm -f "$_ubf" && finding FIXED "Removed unpackaged file $_ubf."
     fi
-  done < <(comm -23 <(find /usr/bin /usr/sbin -maxdepth 1 -type f 2>/dev/null | sort -u) "$OWNED_DB" 2>/dev/null || true)
+  done < <(comm -23 <(find /usr/bin /usr/sbin /usr/lib -maxdepth 1 -type f 2>/dev/null | sort -u) "$OWNED_DB" 2>/dev/null || true)
+
+  if command -v file >/dev/null 2>&1; then
+    local _so _sotype
+    for _so in /usr/lib/*.so; do
+      [[ -f "$_so" && ! -L "$_so" ]] || continue
+      _sotype="$(file -b "$_so" 2>/dev/null || true)"
+      if [[ -n "$_sotype" && "$_sotype" != *ELF* ]]; then
+        finding CRITICAL "Non-ELF shared library in /usr/lib: $_so ($_sotype)"
+        if ask_yes_no "Remove suspicious non-ELF file $_so (backed up first)?" destructive; then
+          command -v chattr >/dev/null 2>&1 && chattr -ia "$_so" 2>/dev/null || true
+          backup_file "$_so"
+          rm -f "$_so" && finding FIXED "Removed suspicious non-ELF file $_so."
+        fi
+      fi
+    done
+  fi
 
   # 8c. Suspicious top-level hidden files in /home/.*
   local _hf
@@ -3829,7 +3932,8 @@ EOF
   # 5. Count pending updates, highlight critical apps, & run dist-upgrade + snap refresh
   if [[ "$MODE" == "audit" ]]; then
     local pend
-    pend="$(apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep -c '^Inst ' || echo 0)"
+    pend="$(apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep -c '^Inst ' || true)"
+    pend="${pend:-0}"
     finding INFO "Pending APT upgrades (simulated dist-upgrade): $pend"
   else
     apt_update_once
