@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  lint-and-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+
+      - name: Bash syntax check
+        run: bash -n ccp-script.sh tests/*.sh
+
+      - name: ShellCheck (-S warning)
+        run: shellcheck -S warning ccp-script.sh tests/*.sh
+
+      - name: Unit & regression tests
+        run: bash tests/test_ccp_script.sh ccp-script.sh
+
+  container-integration:
+    needs: lint-and-unit
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - debian:12
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run container integration test
+        run: bash tests/in-container.sh
