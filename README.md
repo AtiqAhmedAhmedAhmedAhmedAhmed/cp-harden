@@ -6,7 +6,7 @@ Automated hardening script benchmark and upgrade history across Ethan Ho (`eth00
 
 | Image | OS | Baseline | Forensics | `ccp-script.sh` Only | Final Manual Score | Script Version |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **MSF24 Debian 11** *(Mock Semifinals 2024)* | Debian 11 (bullseye) | `0 / 100` | `3 / 3` (`15 pts`) | `25 / 46` (`54 pts`, `0` penalties) | **`38 / 46` (`79 / 100 pts` net w/ 1 Dovecot restart penalty; `84` raw)** | v2.9.0 → **v2.12.0** |
+| **MSF24 Debian 11** *(Mock Semifinals 2024)* | Debian 11 (bullseye) | `0 / 100` | `3 / 3` (`15 pts`) | `25 / 46` (`54 pts`, `0` penalties) | **`38 / 46` (`79 / 100 pts` net w/ 1 Dovecot restart penalty; `84` raw)** | v2.9.0 → **v2.13.0** |
 | **MSF24 Ubuntu 22** *(Mock Semifinals 2024)* | Ubuntu 22.04.3 LTS | `0 / 100` | `4 / 4` (`20 pts`) | `20 / 44` (`44 pts` gained / `39` net w/ Kibana ENOSPC) | **`35 / 44` (`80 / 100 pts`, `0` penalties)** | v2.7.0 → **v2.9.0** |
 | **System Hardening 7** (`roo-server`) | Ubuntu 22.04 LTS | `0 / 100` | `5 / 5` (`50 pts`) | `13 / 17` (`82 pts` pre-reboot / `70 pts` post-reboot) | **`17 / 17` (`100 / 100 pts`)** | v2.5.0 → **v2.7.0** *(rebased on repo v2.6.0 `47d6785`)* |
 | **System Hardening 6** (`Narnia Server`) | Ubuntu 20.04.3 LTS | `0 / 100` | `5 / 5` (`35 pts`) | `10 / 24` (`53 pts`) | **`23 / 24` (`97 / 100 pts`)** | v2.4.0 → **v2.5.0** |
@@ -142,6 +142,29 @@ Selectively integrated high-ROI safety and testing ideas inspired by [Ripper1004
    - **Docker:** Offers to remove non-admin users from the root-equivalent `docker` group (`gpasswd -d`) and audits `/etc/docker/daemon.json` for `no-new-privileges: true` and `icc: false`.
 3. **Full `ShellCheck 0.12.0 -S warning` sweep (`0` warnings across all 5 scripts):** Eliminated all **18 `SC2337`** `pipefail` + `SIGPIPE` race conditions (converting `cmd | grep -q` to `<<<` / `< <(cmd)` including `pkg_installed()` and `sec_updates()`), removed unused dead variables (`README_HOSTS`, `changed`), and annotated intentional OS/color globals.
 4. **Container integration test suite (`tests/`):** Added `test.conf`, `plant-vulns.sh`, `verify.sh`, and `in-container.sh` (end-to-end planting, `--apply --yes`, remediation verification, and `--undo` backup-restore check) alongside `.github/workflows/ci.yml` (`lint-and-unit` + matrix `ubuntu:22.04`, `ubuntu:24.04`, `debian:12`).
+
+## `ccp-script.sh` v2.13.0 Upgrades (Bugfix Audit, Safety Hardening & Expanded CI)
+
+Integrated high-impact bug fixes from the MIT-licensed fork [jyu6058-eng/cyberpatriot-script-tests](https://github.com/jyu6058-eng/cyberpatriot-script-tests) (commit `0de0f82`, branched from `30c06dc`), alongside additional lint and edge-case fixes:
+
+1. **Safety & rollback fixes:**
+   - **Protected-package guard (`remove_packages`):** Parses both `Remv` and `Purg` from `apt-get -s purge`, anchors `PROTECTED_PKG_RE` to whole package names (so `python3-impacket` and `aptitude` are no longer shielded), and prompts separately before removing empty metapackages (`ubuntu-desktop`, `mint-meta-*`).
+   - **DEB822 `.sources` stanza handling (`sec_updates`):** Disabling Kali/Parrot/BlackArch in `.sources` files now comments out the entire stanza and validates with `apt-get indextargets` (auto-restoring on error).
+   - **Symlink-safe editing & `--undo`:** Added `--follow-symlinks` to `sed -i` calls, `readlink -f` to `backup_file()` / `restore_backup()`, directory restore support in `run_undo()`, and idempotent `record_created_file()` so a second run backs up pre-existing files instead of deleting them on `--undo`.
+   - **In-loop file snapshots & shared-UID safety:** Reads `/etc/passwd`, `/etc/shadow`, sudoers, persistence files, `/etc/hosts`, and `/etc/crontab` into memory before rewriting them, skips `pkill -KILL -u` when another account shares that UID, and backs up media files before deletion (with optional per-file prompting).
+2. **Eliminated false `FIXED` reports:**
+   - Replaced `awk` `\b` matching (interpreted as backspace `0x08`) with `comment_hits()` (exact `grep -n` line numbers, verified post-edit) and backslash-safe `comment_exact()`.
+   - Added `restart_active()` so `mariadb`/`mysql` and `bind9`/`named` both restart when active, restarts `apache2` / `php*-fpm` after `php.ini` edits, and verifies `apt-get purge`, `chmod`/`chown`, `ufw enable`, `aa-enforce`, and service restarts before logging `FIXED`.
+3. **Hardening & `--audit` improvements:**
+   - Detects `#UID` sudoers rules, `@include` files outside `/etc/sudoers.d`, privileged **primary** groups (`sudo`/`adm`/`docker`/`root`), shared non-zero UIDs, and login-capable accounts above UID 65534.
+   - Expands SUID/SGID detection to real package binary names (`vim.basic`, `mawk`, `nc.openbsd`, etc.) plus any unpackaged SUID/SGID binary.
+   - Fixes UFW allow-rule auditing to compare whole port numbers (`ufw_rule_expected`), reviews stored rules even when UFW starts disabled, and patches `/etc/ufw/sysctl.conf` so UFW stops resetting `log_martians=0`.
+   - Reports weak SSH (`sshd -T` + `Match` overrides), Apache, Nginx, Postfix `VRFY`, Dovecot `disable_plaintext_auth = no`, and LightDM guest login in `--audit` mode.
+   - Forces `chpasswd -c SHA512`, skips stock PAM conffiles via dpkg MD5 check, improves README keyword parsing (`Secure Shell (SSH)` → `ssh`), removes `xargs` from `normalize_list()`, and prompts separately for GDM3 autologin.
+4. **Additional `v2.13.0` review fixes & expanded CI:**
+   - Fixed the reintroduced `SC2337` `pipefail` race on `ufw status | grep -q` (maintaining **0 warnings** under `ShellCheck 0.12.0 -S warning`).
+   - Ensures `/run/sshd` exists before `sshd -T` in `audit_sshd()`, removes the `head -n1` pipeline in `sshd_value()`, and gates the standalone Dovecot `disable_plaintext_auth` check on `is_critical_service dovecot`.
+   - Added unit and container integration tests covering `normalize_list`, `comment_hits`/`comment_exact`, `is_human_account`, `ufw_rule_expected`, `PROTECTED_PKG_RE`, `record_created_file`, privileged primary group, `#UID` sudoers, symlinked Apache vhost, DEB822 `.sources`, unowned SUID binary, `/etc/crontab` `nc` line, and media backup.
 
 ---
 
