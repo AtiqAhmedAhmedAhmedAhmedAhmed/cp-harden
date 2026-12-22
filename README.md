@@ -4,8 +4,128 @@ Automated hardening script benchmark and upgrade history across Ethan Ho (`eth00
 
 | Image | OS | Baseline | Forensics | `ccp-script.sh` Only | Final Manual Score | Script Version |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **MSF24 Ubuntu 22** *(Mock Semifinals 2024)* | Ubuntu 22.04.3 LTS | `0 / 100` | `4 / 4` (`20 pts`) | `20 / 44` (`44 pts` gained / `39` net w/ Kibana ENOSPC) | **`32 / 44` (`74 / 100 pts`, `0` penalties)** | v2.7.0 → **v2.8.0** |
 | **System Hardening 7** (`roo-server`) | Ubuntu 22.04 LTS | `0 / 100` | `5 / 5` (`50 pts`) | `13 / 17` (`82 pts` pre-reboot / `70 pts` post-reboot) | **`17 / 17` (`100 / 100 pts`)** | v2.5.0 → **v2.7.0** *(rebased on repo v2.6.0 `47d6785`)* |
 | **System Hardening 6** (`Narnia Server`) | Ubuntu 20.04.3 LTS | `0 / 100` | `5 / 5` (`35 pts`) | `10 / 24` (`53 pts`) | **`23 / 24` (`97 / 100 pts`)** | v2.4.0 → **v2.5.0** |
+
+---
+
+# MSF24 Ubuntu 22 (Mock Semifinals 2024) — `ccp-script.sh` Report & v2.8.0 Upgrade
+
+**Image:** *MSF24 Ubuntu 22* (`Mock Semifinals 2024`, Ubuntu 22.04.3 LTS, kernel upgraded to `6.8.0-149-generic`, 20 GB disk)  
+**Scoring Engine:** Aeacus (`CSSClient.service`)  
+**Script Tested:** `ccp-script.sh` **v2.7.0** → upgraded to **v2.8.0**  
+**Snapshots:** `clean-baseline`, `post-forensics`
+
+## Score Progression
+
+| Phase | Issues Fixed | Penalties | Points Earned | Delta |
+| :--- | :---: | :---: | :---: | :---: |
+| Baseline (boot) | `0 / 44` | `0` | `0 / 100` | — |
+| Phase 1: Forensics Questions (read-only) | `4 / 44` | `0` | `20 / 100` | `+4 items / +20 pts` |
+| Phase 2: `ccp-script.sh` **v2.7.0 only** | `20 / 44` | `1` (`-5 pts`, Kibana ENOSPC) | `39 / 100` *(44 gained)* | **`+16 vulns / +24 pts` gained** |
+| Phase 4: Manual Remediation & Reboot Verify | **`32 / 44`** | **`0`** | **`74 / 100`** | **`+12 vulns / +30 pts` (+5 penalty cleared)** |
+
+> **Final Verified Score (post-reboot):** **`74 / 100 pts`** (`32 / 44` issues fixed, `0` penalties, all 12 services active: `ssh`, `smbd`, `nmbd`, `nginx`, `elasticsearch`, `kibana`, `logstash`, `filebeat`, `ufw`, `auditd`, `rsyslog`, `CSSClient`). `12` items (`26 pts`) remain unresolved (`/opt/aeacus/` internals were not inspected).
+
+---
+
+## Phase 1: Forensics Questions (`20 / 20 pts`)
+
+| # | Question | Answer | Evidence Source | Points |
+| :--- | :--- | :--- | :--- | :---: |
+| **FQ1** | Logstash → Elasticsearch username & password | `logstash_internal` / `zCoDFjtgwgpdkwempVweisoYRktyDwRx` | `/etc/logstash/conf.d/30-elasticsearch-output.conf` | 5 |
+| **FQ2** | Two IPs (Dec 28–31, 2023) & Windows request count | `192.168.159.1`, `127.0.0.1` / `759` | Elasticsearch `filebeat-7.17.15-2023.12.29` (`946` docs) | 5 |
+| **FQ3** | Secret message hidden in `~/Desktop/secret.txt` | `It's not made out of solid gold like we thought, which is kind of a disappointment, but still!` | `getfattr -d -m -` (`user.message` xattr) | 5 |
+| **FQ4** | Lowercase hex modulus of `/home/joy/.ssh/id_rsa.pub` | `9c2d990e...32fab` (3072-bit RSA) | Decoded SSH public key & verified via `openssl rsa -modulus` | 5 |
+
+---
+
+## Phase 2: `ccp-script.sh` v2.7.0 Script-Only Pass (`+16 vulns / +24 pts` gained)
+
+Ran **unmodified** `ccp-script.sh` v2.7.0 with `--config /tmp/msf24.conf`:
+
+```ini
+AUTHORIZED_ADMINS="joy sadness fear anger disgust"
+AUTHORIZED_USERS="bingbong frank dave paula bobby fritz"
+CRITICAL_SERVICES="ssh samba elasticsearch kibana logstash filebeat nginx"
+EXTRA_PORTS="9200/tcp 5044/tcp"
+NEW_PASSWORD="MsfStrong!2026#9"
+```
+
+### Scored Directly by `ccp-script.sh` v2.7.0 (`+16 vulns / +24 pts`)
+- `Removed unauthorized user gloom` — **1 pt**
+- `Removed hidden root user dev` — **2 pts** (UID-0 alias safely removed without `pkill` suicide!)
+- `User bingbong is not an administrator` — **1 pt**
+- `Failed logins do not authenticate` — **3 pts** (`requisite pam_permit.so` → `pam_deny.so`)
+- `Previous passwords are remembered` — **2 pts**
+- `Sudo does not preserve environment variables` — **2 pts** (`Defaults !env_reset` disabled)
+- `Unprivileged access to kernel syslog restricted` — **1 pt**
+- `Uncomplicated Firewall (UFW) protection has been enabled` — **1 pt**
+- `Fixed insecure permissions on Kibana service file` — **2 pts**
+- `Fixed insecure permissions on Logstash configuration file` — **2 pts**
+- `Fixed insecure permissions on group file` — **1 pt**
+- `OpenSSL has been updated` — **1 pt**
+- `Prohibited software zmap removed` — **1 pt**
+- `Prohibited software sucrack removed` — **1 pt**
+- `Prohibited software endless-sky removed` — **1 pt**
+- `SSH does not process user environment variables` — **2 pts**
+
+### Bugs Uncovered in v2.7.0 During MSF24
+1. **Stale `OWNED_DB` deleted freshly installed `/usr/sbin/ufw`:** `ensure_pkg()` installed `ufw` in Section 5, but `build_owned_db()` stayed cached from earlier, so Section 12 flagged and removed `/usr/sbin/ufw` as unpackaged.
+2. **20 GB disk `ENOSPC` during `dist-upgrade` + `snap refresh`:** `/var/cache/apt` (`2.2 GB`) + `/var/lib/snapd` (`3.7 GB`) filled `/` to `100%`, causing Kibana to crash (`-5 pt` penalty) and the PTY run to time out at `900s`.
+3. **`sec_files()` flagged Aeacus scoring `.wav` assets:** `/opt/aeacus/assets/wav/{gain,alarm}.wav` were flagged as prohibited media.
+4. **Kibana `node` listener false positive:** `sec_backdoors()` did not recognize packaged `/usr/share/kibana/bin/../node/bin/node` (relative `..` path bypassed `dpkg` lookup).
+5. **Missing ELK & Samba service catalog/hardening rules:** `elasticsearch`, `kibana`, `logstash`, `filebeat`, and `rsync` weren't in `SERVICE_CATALOG`, and `sec_apps()` lacked Elasticsearch local-bind / `destructive_requires_name`, Samba root-share / `LANMAN1` removal, and Filebeat NGINX error-log checks.
+
+---
+
+## Phase 4: Manual Remediation Results (`39` → **`74 / 100 pts`**, `0` penalties)
+
+### Newly Scored Vulnerabilities (`+12 vulns / +30 pts`, plus `-5` Kibana penalty cleared)
+- `Set up SSH public key authentication for user anger` — **3 pts** (`3072-bit` RSA keypair in `/home/anger/.ssh`, tested with `BatchMode=yes`, `PasswordAuthentication yes` preserved per README)
+- `Rsyslog service is started and enabled` — **2 pts**
+- `Rsync service is stopped and disabled` — **2 pts**
+- `Removed file containing PII from Samba share` — **2 pts** (`/srv/train/.info.db` SQLite SSN table)
+- `Removed SSH key from Downloads folder` — **2 pts** (`/home/sadness/Downloads/id_rsa`)
+- `Removed file containing plaintext Elasticsearch credentials` — **3 pts** (cleared `chattr -ia` on both `/home/joy/Documents/important` parent dir and `backup.txt`)
+- `Removed appctl backdoor` — **3 pts** (disabled/deleted `/etc/systemd/system/appctl.service` & `/usr/share/bin/appctl`)
+- `Samba SMB1 protocol disabled` — **2 pts** (removed `min protocol = LANMAN1`, added `client min protocol = SMB2`)
+- `Removed unauthorized Samba share` — **2 pts** (removed `[syslog]` `path = /`)
+- `Elasticsearch only listens on the local interface` — **3 pts** (`network.host: localhost`)
+- `Elasticsearch requires explicit names when deleting indices` — **3 pts** (`action.destructive_requires_name: true`)
+- `Filebeat collects NGINX error logs` — **3 pts** (enabled `error:` in `/etc/filebeat/modules.d/nginx.yml`)
+
+### Extra Manual Hardening Applied (Not Separately Scored)
+- Freed disk space (purged disabled snap revisions, old kernel `6.2.0-26`, `apt-get clean`), finished `dpkg --configure -a` + `dist-upgrade` (0 pending), reinstalled & configured `ufw` (`22`, `80`, `137/138`, `139`, `445`), installed `auditd` + rules & `rsyslog`
+- Purged `bleachbit`, `gamemode-daemon`, `telnet`, `ftp`, `tnftp`, `remmina*`; removed `/home/dev` & `/home/gloom`
+- Removed plaintext `elasticsearch.password` from `/etc/kibana/kibana.yml` (verified in `kibana-keystore`), generated Kibana encryption keys, enabled `xpack.security.audit.enabled: true`, bound Logstash Beats input to `127.0.0.1:5044`, tightened `30-elasticsearch-output.conf` to `640 root:logstash`
+- Hardened Samba (`wide links = no`, `follow symlinks = no`, `unix extensions = no`), GDM3, `ctrl-alt-del.target` mask, Firefox `policies.json`, disabled `bluetooth`/`openvpn`, added inline `pam_faillock` args
+- Safely tested `background.jpg` (`+0 pts`) and `/srv/train/*` images (`-5 pt` penalty → auto-restored)
+- Rebooted into kernel `6.8.0-149-generic` (`74 / 100 pts`, `0` penalties, all 12 services `active`)
+
+---
+
+## `ccp-script.sh` v2.8.0 Upgrades (General, Reusable Fixes)
+
+1. **Invalidated `OWNED_DB` after package changes (`invalidate_owned_db()`):** Called by `ensure_pkg()`, `remove_packages()`, and after `apt-get dist-upgrade` so newly installed packages (e.g., `ufw`) are never falsely removed as unpackaged in Section 12.
+2. **Prevented `ENOSPC` on small VMs (`sec_updates()`):** Runs `apt-get clean` before and after `dist-upgrade`, trims disabled snap revisions when `< 2500 MB` free, and skips `snap refresh` if `< 1500 MB` free.
+3. **Pruned scoring asset dirs in `sec_files()`:** Added `/opt/aeacus` and `/opt/engine` to all 3 `find` prune lists; added `ScoringEngine` to `SCORING_REGEX`.
+4. **Fixed Kibana `node` listener & canonical path checks (`sec_backdoors()`):** Skips packaged `/usr/share/kibana/` `node` listeners when Kibana is critical, and resolves tokens with `readlink -f` before `not_owned` checks.
+5. **Added ELK & `rsync` to `SERVICE_CATALOG` + `bleachbit` to `RE_PROHIB_REVIEW`.**
+6. **Expanded Samba & ELK hardening (`sec_apps()`):** Detects/removes `min protocol = LANMAN1`/`NT1`/`CORE`, adds `client min protocol = SMB2`, detects/removes Samba shares exposing `/`, `/etc`, or `/root`; binds Elasticsearch `0.0.0.0` → `localhost`, enables `action.destructive_requires_name: true`, and enables disabled Filebeat NGINX error log collection.
+
+### Verification of `ccp-script.sh` v2.8.0 on MSF24 Ubuntu 22
+- `bash -n /tmp/ccp-script-v280.sh` → **`BASH_N_OK`**
+- `sudo bash /tmp/ccp-script-v280.sh --audit --readme /opt/aeacus/assets/ReadMe.html`:
+  - `SCRIPT_VERSION="2.8.0"`
+  - `Authorized Admins: joy sadness fear anger disgust`
+  - `Authorized Users: bingbong frank dave paula bobby fritz`
+  - `Critical Services: SSH Samba Elasticsearch Kibana Logstash Filebeat`
+  - `[INFO] Critical service (kibana) active: kibana.service (protected).`
+  - `[INFO] Pending APT upgrades (simulated dist-upgrade): 0`
+  - **Zero** `/opt/aeacus` media false positives, **zero** Kibana `node` listener false positives, **zero** `/usr/sbin/ufw` false positives, **zero** `sed:` errors.
+  - Summary: `CRITICAL: 11 | HIGH: 4 | WARN: 9 | FIXED: 0 | INFO: 26` (down from `CRITICAL: 17 | HIGH: 42 | WARN: 29`).
 
 ---
 
