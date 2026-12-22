@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.8.0"
+SCRIPT_VERSION="2.9.0"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -2880,6 +2880,21 @@ PYALIAS
         fi
       fi
     fi
+    # Enforce SMB encryption (required) when missing or weakened
+    if ! grep -qiE '^[[:space:]]*smb encrypt[[:space:]]*=[[:space:]]*(required|mandatory)' /etc/samba/smb.conf; then
+      finding WARN "Samba (/etc/samba/smb.conf) does not require SMB encryption (smb encrypt = required)."
+      if ask_yes_no "Require SMB encryption (smb encrypt = required) in /etc/samba/smb.conf?"; then
+        backup_file /etc/samba/smb.conf
+        set_ini_key /etc/samba/smb.conf global "smb encrypt" "required"
+        if command -v testparm >/dev/null 2>&1 && testparm -s >/dev/null 2>&1; then
+          restart_or_rollback smbd /etc/samba/smb.conf
+          finding FIXED "Enabled required SMB encryption in Samba."
+        else
+          restore_backup /etc/samba/smb.conf
+          finding CRITICAL "testparm failed after setting smb encrypt — rolled back!"
+        fi
+      fi
+    fi
     # Detect Samba shares exposing root/system directories (path = /, /etc, /root)
     local _bad_shares
     _bad_shares="$(awk '
@@ -2956,6 +2971,21 @@ PYALIAS
         rm -f "$_tmp_fb"
         restart_or_rollback filebeat /etc/filebeat/modules.d/nginx.yml
         finding FIXED "Enabled Filebeat nginx error log collection."
+      fi
+    fi
+  fi
+
+  # Filebeat system logs module
+  if [[ -f /etc/filebeat/modules.d/system.yml.disabled && ! -f /etc/filebeat/modules.d/system.yml ]] && command -v filebeat >/dev/null 2>&1; then
+    finding WARN "Filebeat 'system' logs module is disabled (/etc/filebeat/modules.d/system.yml.disabled)."
+    if ask_yes_no "Enable Filebeat system logs module (filebeat modules enable system)?"; then
+      if filebeat modules enable system >/dev/null 2>&1 && filebeat test config >/dev/null 2>&1; then
+        record_created_file /etc/filebeat/modules.d/system.yml
+        restart_or_rollback filebeat
+        finding FIXED "Enabled Filebeat system logs module."
+      else
+        filebeat modules disable system >/dev/null 2>&1 || true
+        finding WARN "Filebeat system module enable/test failed — reverted."
       fi
     fi
   fi
@@ -3140,6 +3170,18 @@ sec_kernel() {
       fi
     done
     finding FIXED "Applied ${#sysctl_kv[@]} sysctl settings to /etc/sysctl.conf (remaining drift: $still_wrong)."
+
+    # Disable apport so fs.suid_dumpable=0 persists across reboots
+    if [[ -f /etc/default/apport ]] && grep -qE '^[[:space:]]*enabled[[:space:]]*=[[:space:]]*1' /etc/default/apport; then
+      finding WARN "apport is enabled in /etc/default/apport and may reset fs.suid_dumpable=2 on reboot."
+      if ask_yes_no "Disable apport (/etc/default/apport enabled=0 + stop/disable service)?"; then
+        backup_file /etc/default/apport
+        sed -i -E 's/^[[:space:]]*enabled[[:space:]]*=[[:space:]]*1/enabled=0/' /etc/default/apport
+        systemctl disable --now apport.service apport-autoreport.timer apport-autoreport.path >/dev/null 2>&1 || true
+        sysctl -w fs.suid_dumpable=0 >/dev/null 2>&1 || true
+        finding FIXED "Disabled apport so fs.suid_dumpable=0 persists across reboots."
+      fi
+    fi
 
     # Disable core dumps in limits.conf, limits.d, and systemd coredump.conf
     if [[ -f /etc/security/limits.conf ]]; then
@@ -4104,6 +4146,32 @@ sec_apparmor() {
     finding INFO "AppArmor service is enabled/active."
   fi
 
+  # Re-enable disabled AppArmor profiles in /etc/apparmor.d/disable/
+  if [[ -d /etc/apparmor.d/disable ]]; then
+    local dis_links=() dl base
+    for dl in /etc/apparmor.d/disable/*; do
+      [[ -L "$dl" || -f "$dl" ]] || continue
+      base="$(basename "$dl")"
+      [[ -f "/etc/apparmor.d/$base" ]] && dis_links+=("$dl")
+    done
+    if (( ${#dis_links[@]} > 0 )); then
+      finding WARN "${#dis_links[@]} disabled AppArmor profile(s) in /etc/apparmor.d/disable/: ${dis_links[*]}"
+      if ask_yes_no "Re-enable and enforce disabled AppArmor profile(s)?"; then
+        for dl in "${dis_links[@]}"; do
+          base="$(basename "$dl")"
+          rm -f "$dl"
+          if command -v apparmor_parser >/dev/null 2>&1; then
+            apparmor_parser -r "/etc/apparmor.d/$base" >/dev/null 2>&1 || true
+          fi
+          if command -v aa-enforce >/dev/null 2>&1; then
+            aa-enforce "/etc/apparmor.d/$base" >/dev/null 2>&1 || true
+          fi
+        done
+        finding FIXED "Re-enabled AppArmor profile(s): ${dis_links[*]}"
+      fi
+    fi
+  fi
+
   # Enforce complain-mode profiles
   if command -v aa-status >/dev/null 2>&1; then
     local comp=()
@@ -4306,9 +4374,11 @@ sec_desktop() {
     if ask_yes_no "Configure system-wide dconf screen lock (5 min idle, immediate lock) & disable media automount?"; then
       ensure_pkg dconf-cli || true
       mkdir -p /etc/dconf/profile /etc/dconf/db/local.d/locks
+      chmod 755 /etc/dconf /etc/dconf/profile /etc/dconf/db /etc/dconf/db/local.d /etc/dconf/db/local.d/locks 2>/dev/null || true
       if [[ ! -f /etc/dconf/profile/user ]]; then
         record_created_file /etc/dconf/profile/user
         printf 'user-db:user\nsystem-db:local\n' > /etc/dconf/profile/user
+        chmod 644 /etc/dconf/profile/user
       fi
       local dsl="/etc/dconf/db/local.d/00-cp-super-screenlock"
       record_created_file "$dsl"
@@ -4376,7 +4446,9 @@ EOF
 /org/mate/media-handling/automount-open
 /org/mate/media-handling/autorun-never
 EOF
+      chmod 644 "$dsl" "$dmedia" "$dlocks" 2>/dev/null || true
       dconf update 2>/dev/null || true
+      [[ -f /etc/dconf/db/local ]] && chmod 644 /etc/dconf/db/local 2>/dev/null || true
       finding FIXED "Configured and locked dconf screen lock & media automount defaults."
     fi
   fi
@@ -4417,6 +4489,26 @@ sec_browser() {
           finding FIXED "Commented out weakened prefs in $pf."
         fi
       fi
+      # Check OCSP certificate validity checking (security.OCSP.enabled = 0 disables it)
+      local bad_ocsp
+      bad_ocsp="$(grep -nE '(user_pref|pref|lockPref|defaultPref|sticky_pref)\("security\.OCSP\.enabled",[[:space:]]*0\)' "$pf" 2>/dev/null || true)"
+      if [[ -n "$bad_ocsp" ]]; then
+        finding HIGH "Firefox OCSP certificate validity checking is disabled in $pf:"
+        printf '%s\n' "$bad_ocsp" | sed 's/^/    /' | tee -a "$REPORT_FILE"
+        powner="$(stat -c '%U' "$pf" 2>/dev/null || echo "")"
+        if [[ "$powner" != "root" && -n "$powner" ]] && pgrep -u "$powner" -x 'firefox|firefox-bin|firefox-esr' >/dev/null 2>&1; then
+          finding SKIP "Firefox is running for '$powner' — close Firefox before editing $pf."
+        elif ask_yes_no "Re-enable security.OCSP.enabled=1 in $pf?"; then
+          backup_file "$pf"
+          local pgroup pmode
+          pgroup="$(stat -c '%G' "$pf" 2>/dev/null || echo "")"
+          pmode="$(stat -c '%a' "$pf" 2>/dev/null || echo "")"
+          sed -i -E 's/((user_pref|pref|lockPref|defaultPref|sticky_pref)\("security\.OCSP\.enabled",[[:space:]]*)0(\))/\11\3/' "$pf"
+          [[ -n "$powner" && -n "$pgroup" ]] && chown "$powner:$pgroup" "$pf" 2>/dev/null || true
+          [[ -n "$pmode" ]] && chmod "$pmode" "$pf" 2>/dev/null || true
+          finding FIXED "Re-enabled security.OCSP.enabled=1 in $pf."
+        fi
+      fi
     done
 
     # 2. Check existing Mint/ESR distribution policy and write LOCKED policies.json
@@ -4433,6 +4525,7 @@ sec_browser() {
         finding WARN "No locked Firefox policy at $pol_file."
         if ask_yes_no "Write locked Firefox security policy at $pol_file?"; then
           mkdir -p "$pol_dir"
+          chmod 755 "$(dirname "$pol_dir")" "$pol_dir" 2>/dev/null || true
           record_created_file "$pol_file"
           cat > "$pol_file" <<'EOF'
 {
@@ -4450,7 +4543,8 @@ sec_browser() {
       "extensions.blocklist.enabled": { "Value": true, "Status": "locked" },
       "browser.safebrowsing.malware.enabled": { "Value": true, "Status": "locked" },
       "browser.safebrowsing.phishing.enabled": { "Value": true, "Status": "locked" },
-      "browser.safebrowsing.downloads.enabled": { "Value": true, "Status": "locked" }
+      "browser.safebrowsing.downloads.enabled": { "Value": true, "Status": "locked" },
+      "security.OCSP.enabled": { "Value": 1, "Status": "locked" }
     }
   }
 }
@@ -4459,6 +4553,17 @@ EOF
           finding FIXED "Created locked Firefox policy at $pol_file (restart Firefox to apply)."
         fi
       else
+        local pol_dmode pol_fmode
+        pol_dmode="$(stat -c '%a' "$pol_dir" 2>/dev/null || echo "")"
+        pol_fmode="$(stat -c '%a' "$pol_file" 2>/dev/null || echo "")"
+        if [[ "$pol_dmode" != "755" || "$pol_fmode" != "644" ]]; then
+          finding WARN "Firefox policy permissions may block non-root users ($pol_dir=$pol_dmode, $pol_file=$pol_fmode)."
+          if ask_yes_no "Fix Firefox policy permissions (chmod 755 $pol_dir, chmod 644 $pol_file)?"; then
+            chmod 755 "$(dirname "$pol_dir")" "$pol_dir" 2>/dev/null || true
+            chmod 644 "$pol_file" 2>/dev/null || true
+            finding FIXED "Fixed permissions on $pol_dir (755) and $pol_file (644)."
+          fi
+        fi
         finding INFO "Existing Firefox policy found at $pol_file — review manually for weakened entries."
       fi
     done
@@ -4483,6 +4588,7 @@ EOF
       finding WARN "No managed Chromium/Chrome security policy at $cd_file."
       if ask_yes_no "Write hardened Chromium/Chrome policy at $cd_file?"; then
         mkdir -p "$cd_dir"
+        chmod 755 "$(dirname "$cd_dir")" "$cd_dir" 2>/dev/null || true
         record_created_file "$cd_file"
         cat > "$cd_file" <<'EOF'
 {
