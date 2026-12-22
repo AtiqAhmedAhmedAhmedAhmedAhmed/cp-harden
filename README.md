@@ -4,7 +4,7 @@ Automated hardening script benchmark and upgrade history across Ethan Ho (`eth00
 
 | Image | OS | Baseline | Forensics | `ccp-script.sh` Only | Final Manual Score | Script Version |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **MSF24 Debian 11** *(Mock Semifinals 2024)* | Debian 11 (bullseye) | `0 / 100` | `3 / 3` (`15 pts`) | `25 / 46` (`54 pts`, `0` penalties) | **`38 / 46` (`79 / 100 pts` net w/ 1 Dovecot restart penalty; `84` raw)** | v2.9.0 → **v2.10.0** |
+| **MSF24 Debian 11** *(Mock Semifinals 2024)* | Debian 11 (bullseye) | `0 / 100` | `3 / 3` (`15 pts`) | `25 / 46` (`54 pts`, `0` penalties) | **`38 / 46` (`79 / 100 pts` net w/ 1 Dovecot restart penalty; `84` raw)** | v2.9.0 → **v2.11.0** |
 | **MSF24 Ubuntu 22** *(Mock Semifinals 2024)* | Ubuntu 22.04.3 LTS | `0 / 100` | `4 / 4` (`20 pts`) | `20 / 44` (`44 pts` gained / `39` net w/ Kibana ENOSPC) | **`35 / 44` (`80 / 100 pts`, `0` penalties)** | v2.7.0 → **v2.9.0** |
 | **System Hardening 7** (`roo-server`) | Ubuntu 22.04 LTS | `0 / 100` | `5 / 5` (`50 pts`) | `13 / 17` (`82 pts` pre-reboot / `70 pts` post-reboot) | **`17 / 17` (`100 / 100 pts`)** | v2.5.0 → **v2.7.0** *(rebased on repo v2.6.0 `47d6785`)* |
 | **System Hardening 6** (`Narnia Server`) | Ubuntu 20.04.3 LTS | `0 / 100` | `5 / 5` (`35 pts`) | `10 / 24` (`53 pts`) | **`23 / 24` (`97 / 100 pts`)** | v2.4.0 → **v2.5.0** |
@@ -115,6 +115,21 @@ NEW_PASSWORD="MsfStrong!2026#9"
 ### Verification of `ccp-script.sh` v2.10.0 on MSF24 Debian 11
 - `bash -n /tmp/ccp-script-v210.sh` → **`BASH_N_OK`**
 - `sudo -S bash /tmp/ccp-script-v210.sh --audit --no-color --config /tmp/msf24_deb11.conf --only sudoers,permissions,apps,files,desktop,browser` → **`AUDIT_RC=0`**, `CRITICAL: 0 | HIGH: 1 | WARN: 9 | FIXED: 0 | INFO: 5` (the single `HIGH` was a comment line in `config.inc.php`, fixed before push).
+
+## `ccp-script.sh` v2.11.0 Upgrades (Safety, Staging & Regression Tests)
+
+Selectively integrated high-ROI safety and testing ideas inspired by [Ripper1004/CyberPatriot-Toolkit](https://github.com/Ripper1004/CyberPatriot-Toolkit) without altering existing hardening power:
+
+1. **Duplicate-key & `Match`-block-safe `set_kv_file()`:** Rewritten with `awk` + `ENVIRON` (`FILE KEY SEP VAL [STOP_RE]`, 100% backwards-compatible). Replaces the first active match before `STOP_RE`, comments out later active duplicates (`DISABLED-BY-CCP (duplicate)`), uncomments matching `#`/`;` directives while skipping prose comments, preserves tabs/slashes/`&`, and inserts before `STOP_RE` if absent.
+2. **Pre-commit staging & validation (`_STAGE_QUIET=1`):** Stages `/etc/ssh/sshd_config` (validated via `sshd -t -f "$tmp_conf"` before touching live config, with `Match`-block safety) and `/etc/samba/smb.conf` (all 3 edit paths validated via `testparm -s "$_tmp_smb"` before committing). `backup_file()` and `record_created_file()` skip writes while staging.
+3. **Active unauthorized Samba user cleanup (`sec_apps()`):** Prompts to remove unauthorized `pdbedit -L` users via `smbpasswd -x`.
+4. **Source guard (`main()`):** Wrapped CLI entrypoint in `main()` guarded by `[[ "${BASH_SOURCE[0]}" == "$0" ]]` so unit tests can safely source `ccp-script.sh` without root.
+5. **Automated regression test suite (`tests/test_ccp_script.sh`):** 25 isolated unit checks (`bash -n`, optional `shellcheck`, source guard, `set_kv_file`, `Match` block, prose/tab/semicolon/`&`/`/` handling, `set_ini_key`, utilities, Firefox OCSP/boolean `sed`, Roundcube DSN regex).
+6. **Two real bugs caught & fixed by the new tests:** Fixed Firefox boolean `sed` backreference bug (v2.10.0 `\3` printed the pref name instead of `)` — changed to literal `)`) and tightened `set_kv_file()` `comment_re` so prose comments are never uncommented while `; key = val` in `php.ini` is handled properly.
+
+### Verification of `ccp-script.sh` v2.11.0 on MSF24 Debian 11
+- `bash tests/test_ccp_script.sh ccp-script.sh` → **`PASS=25 | FAIL=0`**
+- `sudo -S bash /tmp/ccp-script-v211.sh --audit --no-color --config /tmp/msf24_deb11.conf --only ssh,apps,sudoers,permissions,files,desktop,browser` → **`AUDIT_RC=0`**, **`CRITICAL: 0 | HIGH: 0 | WARN: 9 | FIXED: 0 | INFO: 5`** (Roundcube comment false positive confirmed gone).
 
 ---
 
