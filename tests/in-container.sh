@@ -13,7 +13,7 @@ CONF="$REPO_ROOT/tests/test.conf"
 export DEBIAN_FRONTEND=noninteractive
 if command -v apt-get >/dev/null 2>&1; then
   apt-get update -qq
-  apt-get install -y -qq --no-install-recommends python3 sudo procps iproute2 cron libpam-pwquality >/dev/null 2>&1 || true
+  apt-get install -y -qq --no-install-recommends python3 sudo procps iproute2 cron libpam-pwquality openssh-server apache2 samba-common-bin >/dev/null 2>&1 || true
 fi
 
 bash "$REPO_ROOT/tests/plant-vulns.sh"
@@ -29,7 +29,7 @@ cmd = [
 ]
 prompt_re = re.compile(r"(\[y/N\]|\[Y/n\]|\(y/n\)|\[y/n\])\s*[:?]?\s*$", re.I)
 master, slave = pty.openpty()
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True, start_new_session=True)
 os.close(slave)
 buf = ""
 start = time.time()
