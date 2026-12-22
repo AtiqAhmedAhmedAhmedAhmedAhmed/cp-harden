@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.7.0"
+SCRIPT_VERSION="2.8.0"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -120,7 +120,7 @@ export DEBIAN_FRONTEND=noninteractive
 export LC_ALL=C
 
 # CyberPatriot scoring engine protection patterns (never kill/disable/delete)
-SCORING_REGEX='(CyberPatriot|cyberpatriot|ccs|ccsclient|CCSClient|ScoreReport|aeacus|scoring)'
+SCORING_REGEX='(CyberPatriot|cyberpatriot|ccs|ccsclient|CCSClient|ScoreReport|aeacus|scoring|ScoringEngine)'
 PROTECTED_PKG_RE='^(ubuntu-desktop|ubuntu-minimal|ubuntu-standard|mint-meta-|cinnamon|mate-desktop-environment|gnome-shell|gnome-core|gnome-session|xorg|xserver-xorg|linux-image|linux-generic|systemd|sudo|apt|dpkg|network-manager|openssh-server|gdm3|lightdm|coreutils|bash|libc6|python3|dbus|udev|login|passwd)'
 
 # Built-in prohibited software database (auto-scanned in startup preview & Section 10)
@@ -128,7 +128,7 @@ RE_PROHIB_HACKING='^(hydra|hydra-gtk|thc-hydra|john|john-data|nmap|zenmap|wiresh
 RE_PROHIB_GAMES='^(aisleriot|sol|gnome-mahjongg|gnome-mines|gnome-sudoku|gnome-chess|gnome-robots|gnome-tetravex|gnome-nibbles|gnome-klotski|gnome-taquin|gnome-games|gnome-2048|four-in-a-row|five-or-more|hitori|iagno|lightsoff|quadrapassel|swell-foop|tali|sgt-puzzles|freeciv|freeciv-server|freeciv-client-gtk3|freeciv-client-gtk4|minetest|minetest-server|luanti|supertux|supertuxkart|0ad|wesnoth|wesnoth-core|openttd|frozen-bubble|pingus|neverball|neverputt|extremetuxracer|xonotic|armagetronad|chromium-bsu|freedoom|prboom-plus|openarena|nethack-console|nethack-x11|bsdgames|pacman4console|ninvaders|moon-buggy|steam|steam-installer|steam-launcher|lutris|playonlinux|mahjongg|kpat|ksudoku|kmines|kmahjongg|knights|kdegames|pychess|gnuchess|xboard|tuxpaint|tuxmath|tuxtype|warzone2100|alien-arena|assaultcube|teeworlds|hedgewars|scummvm|dosbox|mame|retroarch|snes9x-gtk|fceux|mupen64plus-ui-console|dolphin-emu|pcsx2|openra|redeclipse|sauerbraten|gbrainy|kobodeluxe|xmoto|mines|solitaire|kapman|katomic|kblackbox|kblocks|kbounce|kbreakout|kdiamond|kfourinline|kgoldrunner|kigo|killbots|kiriki|kjumpingcube|klickety|klines|knetwalk|kolf|kollision|konquest|kreversi|kshisen|ksirk|ksnakeduel|kspaceduel|ksquares|ktuberling|kubrick|lskat|palapeli|picmi|granatier|bovo|bomber)$'
 RE_PROHIB_P2P='^(transmission|transmission-gtk|transmission-qt|transmission-cli|transmission-common|transmission-daemon|deluge|deluged|deluge-gtk|deluge-web|qbittorrent|qbittorrent-nox|vuze|azureus|ktorrent|frostwire|rtorrent|amule|amule-daemon|nicotine|eiskaltdcpp|eiskaltdcpp-gtk|eiskaltdcpp-qt|gtk-gnutella|bittornado|tixati|fragments|biglybt)$'
 RE_PROHIB_REMOTE='^(teamviewer|anydesk|rustdesk|x11vnc|tightvncserver|tigervnc-standalone-server|tigervnc-scraping-server|vino|xrdp|realvnc-vnc-server|nomachine|remmina-plugin-vnc)$'
-RE_PROHIB_REVIEW='^(tcpdump|netcat-openbsd|socat|telnet|ftp|tnftp|tor|torbrowser-launcher|aria2|hexchat|irssi|weechat|pidgin|remmina|nfs-common|smbclient|rdesktop|freerdp2-x11|ophcrack-data|warpinator)$'
+RE_PROHIB_REVIEW='^(tcpdump|netcat-openbsd|socat|telnet|ftp|tnftp|tor|torbrowser-launcher|aria2|hexchat|irssi|weechat|pidgin|remmina|nfs-common|smbclient|rdesktop|freerdp2-x11|ophcrack-data|warpinator|bleachbit)$'
 RE_SEC_GAMES='(^|/)games$'
 RE_GAME_SKIP='^(lib|fonts-)'
 
@@ -192,6 +192,11 @@ SERVICE_CATALOG=(
   "squid proxy|squid|squid.service|3128/tcp|situational"
   "ldap slapd|slapd|slapd.service|389/tcp 636/tcp|situational"
   "minecraft narniacraft mc||minecraft.service|25565/tcp|situational"
+  "elasticsearch elastic es|elasticsearch|elasticsearch.service|9200/tcp|situational"
+  "kibana|kibana|kibana.service|5601/tcp|situational"
+  "logstash|logstash|logstash.service|5044/tcp|situational"
+  "filebeat|filebeat|filebeat.service||situational"
+  "rsync rsyncd||rsync.service|873/tcp|situational"
   "memcached|memcached|memcached.service|11211/tcp|situational"
   "redis|redis-server|redis-server.service redis.service|6379/tcp|situational"
   "irc ircd|inspircd ngircd ircd-hybrid|inspircd.service ngircd.service ircd-hybrid.service|6667/tcp|situational"
@@ -378,11 +383,13 @@ apt_update_once() {
 }
 
 ensure_pkg() {
-  local pkg="$1"
+  local pkg="$1" rc=0
   pkg_installed "$pkg" && return 0
   [[ "$MODE" == "apply" ]] || return 1
   apt_update_once
-  apt-get install -y -q -o DPkg::Lock::Timeout=180 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$pkg" >/dev/null 2>&1
+  apt-get install -y -q -o DPkg::Lock::Timeout=180 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$pkg" >/dev/null 2>&1 || rc=$?
+  invalidate_owned_db
+  return "$rc"
 }
 
 unit_exists() {
@@ -535,8 +542,14 @@ remove_packages() {
   done
   if (( ${#safe[@]} > 0 )); then
     apt-get purge -y -q -o DPkg::Lock::Timeout=180 "${safe[@]}" >/dev/null 2>&1 || true
+    invalidate_owned_db
     finding FIXED "Purged packages: ${safe[*]}"
   fi
+}
+
+invalidate_owned_db() {
+  [[ -n "${OWNED_DB:-}" ]] && rm -f "$OWNED_DB"
+  OWNED_DB=""
 }
 
 build_owned_db() {
@@ -2850,18 +2863,51 @@ PYALIAS
 
   # Samba
   if is_critical_service smbd && [[ -f /etc/samba/smb.conf ]]; then
-    if grep -qiE '^[[:space:]]*(guest ok[[:space:]]*=[[:space:]]*yes|public[[:space:]]*=[[:space:]]*yes|map to guest[[:space:]]*=[[:space:]]*bad user)' /etc/samba/smb.conf; then
-      finding HIGH "Samba (/etc/samba/smb.conf) allows guest/public access!"
+    if grep -qiE '^[[:space:]]*(guest ok[[:space:]]*=[[:space:]]*yes|public[[:space:]]*=[[:space:]]*yes|map to guest[[:space:]]*=[[:space:]]*bad user|min protocol[[:space:]]*=[[:space:]]*(LANMAN1|LANMAN2|NT1|CORE))' /etc/samba/smb.conf; then
+      finding HIGH "Samba (/etc/samba/smb.conf) allows guest/public access or deprecated SMB1/LANMAN protocol!"
       if ask_yes_no "Harden /etc/samba/smb.conf (restrict anonymous=2, map to guest=never, SMB2, disable guest shares)?"; then
         backup_file /etc/samba/smb.conf
+        sed -i -E '/^[[:space:]]*min protocol[[:space:]]*=[[:space:]]*(LANMAN1|LANMAN2|NT1|CORE)/Id' /etc/samba/smb.conf
         set_ini_key /etc/samba/smb.conf global "restrict anonymous" "2"
         set_ini_key /etc/samba/smb.conf global "map to guest" "never"
         set_ini_key /etc/samba/smb.conf global "usershare allow guests" "no"
         set_ini_key /etc/samba/smb.conf global "server min protocol" "SMB2"
+        set_ini_key /etc/samba/smb.conf global "client min protocol" "SMB2"
         sed -i -E 's/^[[:space:]]*(guest ok|public)[[:space:]]*=[[:space:]]*yes/\t\1 = no/I' /etc/samba/smb.conf
         if command -v testparm >/dev/null 2>&1 && testparm -s >/dev/null 2>&1; then
           restart_or_rollback smbd /etc/samba/smb.conf
           finding FIXED "Hardened Samba."
+        fi
+      fi
+    fi
+    # Detect Samba shares exposing root/system directories (path = /, /etc, /root)
+    local _bad_shares
+    _bad_shares="$(awk '
+      /^[[:space:]]*\[[^]]+\][[:space:]]*$/ { sec=$0; gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", sec); next }
+      /^[[:space:]]*path[[:space:]]*=[[:space:]]*(\/|\/etc\/?|\/root\/?)[[:space:]]*$/ && sec != "" { print sec }
+    ' /etc/samba/smb.conf | tr '\n' ' ' | xargs 2>/dev/null || true)"
+    if [[ -n "$_bad_shares" ]]; then
+      finding CRITICAL "Samba share(s) expose sensitive system root path (/, /etc, or /root): $_bad_shares"
+      if ask_yes_no "Remove dangerous Samba share section(s) [$_bad_shares] from /etc/samba/smb.conf?" destructive; then
+        backup_file /etc/samba/smb.conf
+        local _tmp_smb
+        _tmp_smb="$(mktemp)"
+        awk -v bad=" $_bad_shares " '
+          /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+            sec=$0; gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", sec)
+            skip = (index(bad, " " sec " ") > 0)
+            if (skip) next
+          }
+          skip { next }
+          { print }
+        ' /etc/samba/smb.conf > "$_tmp_smb" && cat "$_tmp_smb" > /etc/samba/smb.conf
+        rm -f "$_tmp_smb"
+        if command -v testparm >/dev/null 2>&1 && testparm -s >/dev/null 2>&1; then
+          restart_or_rollback smbd /etc/samba/smb.conf
+          finding FIXED "Removed dangerous Samba share(s): $_bad_shares"
+        else
+          restore_backup /etc/samba/smb.conf
+          finding CRITICAL "testparm failed after share removal — rolled back!"
         fi
       fi
     fi
@@ -2873,6 +2919,44 @@ PYALIAS
           finding HIGH "Unauthorized Samba user in pdbedit: $smbu"
         fi
       done < <(pdbedit -L 2>/dev/null || true)
+    fi
+  fi
+
+  # Elasticsearch
+  if (is_critical_service elasticsearch || [[ -f /etc/elasticsearch/elasticsearch.yml ]]) && [[ -f /etc/elasticsearch/elasticsearch.yml ]]; then
+    if grep -qE '^[[:space:]]*network\.host:[[:space:]]*0\.0\.0\.0' /etc/elasticsearch/elasticsearch.yml; then
+      finding HIGH "Elasticsearch binds to 0.0.0.0 (network.host) — should bind localhost unless remote access required!"
+      if ask_yes_no "Bind Elasticsearch network.host to localhost in /etc/elasticsearch/elasticsearch.yml?"; then
+        backup_file /etc/elasticsearch/elasticsearch.yml
+        sed -i -E 's~^[[:space:]]*network\.host:.*~network.host: localhost~' /etc/elasticsearch/elasticsearch.yml
+        restart_or_rollback elasticsearch /etc/elasticsearch/elasticsearch.yml
+        finding FIXED "Bound Elasticsearch to localhost."
+      fi
+    fi
+    if grep -qE '^[[:space:]]*action\.destructive_requires_name:[[:space:]]*false' /etc/elasticsearch/elasticsearch.yml; then
+      finding HIGH "Elasticsearch allows wildcard index deletion (action.destructive_requires_name: false)!"
+      if ask_yes_no "Set action.destructive_requires_name: true in /etc/elasticsearch/elasticsearch.yml?"; then
+        backup_file /etc/elasticsearch/elasticsearch.yml
+        sed -i -E 's~^[[:space:]]*action\.destructive_requires_name:.*~action.destructive_requires_name: true~' /etc/elasticsearch/elasticsearch.yml
+        restart_or_rollback elasticsearch /etc/elasticsearch/elasticsearch.yml
+        finding FIXED "Enabled action.destructive_requires_name in Elasticsearch."
+      fi
+    fi
+  fi
+
+  # Filebeat NGINX module error logs
+  if [[ -f /etc/filebeat/modules.d/nginx.yml ]]; then
+    if awk '/^[[:space:]]*access:/{a=1;e=0;next} /^[[:space:]]*error:/{e=1;a=0;next} /^[[:space:]]*ingress_controller:/{a=0;e=0;next} a && /enabled:[[:space:]]*true/{ao=1} e && /enabled:[[:space:]]*false/{eo=1} END{exit !(ao && eo)}' /etc/filebeat/modules.d/nginx.yml; then
+      finding WARN "Filebeat nginx module collects access logs but error logs are disabled."
+      if ask_yes_no "Enable Filebeat nginx error log collection (/etc/filebeat/modules.d/nginx.yml)?"; then
+        backup_file /etc/filebeat/modules.d/nginx.yml
+        local _tmp_fb
+        _tmp_fb="$(mktemp)"
+        awk '/^[[:space:]]*error:/{e=1;print;next} e && /enabled:[[:space:]]*false/{sub(/false/,"true");e=0;print;next} /^[^[:space:]]/{e=0} {print}' /etc/filebeat/modules.d/nginx.yml > "$_tmp_fb" && cat "$_tmp_fb" > /etc/filebeat/modules.d/nginx.yml
+        rm -f "$_tmp_fb"
+        restart_or_rollback filebeat /etc/filebeat/modules.d/nginx.yml
+        finding FIXED "Enabled Filebeat nginx error log collection."
+      fi
     fi
   fi
 
@@ -3270,6 +3354,7 @@ sec_files() {
     \( -name '.cache' -o -name '.mozilla' -o -name '.config' -o -name '.local' \
        -o -name '.thunderbird' -o -name '.vscode' -o -name '.steam' \
        -o -name '.npm' -o -name '.cargo' -o -path '/srv/ftp' -o -path '/var/ftp' \
+       -o -path '/opt/aeacus' -o -path '/opt/engine' \
        -o -ipath '*cyberpatriot*' \) -prune -o \
     -type f \( \
       -iname '*.mp3' -o -iname '*.mp4' -o -iname '*.m4v' -o -iname '*.m4a' \
@@ -3299,7 +3384,7 @@ sec_files() {
     [[ -n "$f" ]] && macros+=("$f")
   done < <(find "${roots[@]}" -xdev \
     \( -name '.cache' -o -name '.mozilla' -o -name '.config' -o -name '.local' \
-       -o -name '.thunderbird' -o -path "$WORK_DIR/*" -o -path '/srv/ftp' -o -path '/var/ftp' -o -ipath '*cyberpatriot*' \) -prune -o \
+       -o -name '.thunderbird' -o -path "$WORK_DIR/*" -o -path '/srv/ftp' -o -path '/var/ftp' -o -path '/opt/aeacus' -o -path '/opt/engine' -o -ipath '*cyberpatriot*' \) -prune -o \
     -type f \( -iname '*.xlsm' -o -iname '*.docm' -o -iname '*.pptm' \) -print 2>/dev/null || true)
   if (( ${#macros[@]} > 0 )); then
     for f in "${macros[@]}"; do
@@ -3319,7 +3404,7 @@ sec_files() {
   while IFS= read -r f; do
     [[ -n "$f" ]] && sens+=("$f")
   done < <(find /home /root /srv /opt /tmp /var/tmp /var/www -xdev \
-    \( -path '*/.mozilla/*' -o -path '*/.cache/*' -o -path '*/.config/*' -o -path "$WORK_DIR/*" -o -path '/srv/ftp' -o -path '/var/ftp' -o -ipath '*cyberpatriot*' \) -prune -o \
+    \( -path '*/.mozilla/*' -o -path '*/.cache/*' -o -path '*/.config/*' -o -path "$WORK_DIR/*" -o -path '/srv/ftp' -o -path '/var/ftp' -o -path '/opt/aeacus' -o -path '/opt/engine' -o -ipath '*cyberpatriot*' \) -prune -o \
     -type f \( \
       -iname '*.pcap' -o -iname '*.pcapng' -o -iname '*.cap' -o -iname '*.kdbx' \
       -o -iname 'rockyou*' -o -iname '*wordlist*' -o -iname '*hashes*' \
@@ -3367,6 +3452,10 @@ sec_backdoors() {
         pcmd=""
         [[ -r "/proc/$pid/cmdline" ]] && pcmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
         [[ -z "$pcmd" ]] && pcmd="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+        # Skip legitimate packaged Kibana node listener when Kibana is critical
+        if [[ "$pname" == "node" && "$pcmd" == *"/usr/share/kibana/"* ]] && is_critical_service kibana; then
+          continue
+        fi
         ppid="$(awk '/^PPid:/{print $2}' "/proc/$pid/status" 2>/dev/null || true)"
         ppcmd=""
         if [[ "$ppid" =~ ^[0-9]+$ ]] && (( ppid > 1 )) && [[ -r "/proc/$ppid/cmdline" ]]; then
@@ -3375,13 +3464,15 @@ sec_backdoors() {
         bscripts=()
         for tok in $pcmd; do
           [[ "$tok" == /* && -f "$tok" && ! "$tok" =~ $SCORING_REGEX ]] || continue
-          case "$tok" in
+          local _rtok
+          _rtok="$(readlink -f "$tok" 2>/dev/null || echo "$tok")"
+          case "$_rtok" in
             /bin/*|/usr/bin/*|/sbin/*|/usr/sbin/*)
-              not_owned "$tok" || continue
+              not_owned "$_rtok" || continue
               ;;
           esac
-          if not_owned "$tok"; then
-            in_list "$tok" "${bscripts[*]:-}" || bscripts+=("$tok")
+          if not_owned "$_rtok"; then
+            in_list "$_rtok" "${bscripts[*]:-}" || bscripts+=("$_rtok")
           fi
         done
         finding CRITICAL "Suspicious listening process '$pname' (PID $pid, cmd: ${pcmd:-unknown}): $lline"
@@ -3941,10 +4032,25 @@ EOF
     crit_up="$(apt list --upgradable 2>/dev/null | grep -E '^(chromium|chromium-browser|firefox|firefox-esr|openssh-server|openssl|sudo|linux-image)' | cut -d/ -f1 | tr '\n' ' ' | xargs 2>/dev/null || true)"
     [[ -n "$crit_up" ]] && finding HIGH "Critical packages with updates available: $crit_up"
     if ask_yes_no "Run apt-get dist-upgrade and snap refresh now?"; then
-      local _up_rc=0
+      local _up_rc=0 _avail_mb=0
+      apt-get clean >/dev/null 2>&1 || true
+      _avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
+      if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb < 2500 )) && command -v snap >/dev/null 2>&1; then
+        finding INFO "Low disk space (${_avail_mb}MB free on /) — removing disabled snap revisions before upgrade."
+        snap list --all 2>/dev/null | awk '/disabled/{print $1, $3}' | while read -r _sn _sr; do
+          snap remove "$_sn" --revision="$_sr" >/dev/null 2>&1 || true
+        done
+      fi
       apt-get dist-upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" || _up_rc=$?
+      invalidate_owned_db
+      apt-get clean >/dev/null 2>&1 || true
+      _avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
       if command -v snap >/dev/null 2>&1; then
-        snap refresh 2>/dev/null || true
+        if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb >= 1500 )); then
+          snap refresh 2>/dev/null || true
+        else
+          finding WARN "Skipping 'snap refresh' due to low disk space (${_avail_mb}MB free on /, need >=1500MB)."
+        fi
       fi
       # Re-strip nullok if dist-upgrade triggered pam-auth-update
       if grep -qE '^[[:space:]]*auth[[:space:]].*pam_unix\.so.*nullok' /etc/pam.d/common-auth 2>/dev/null; then
