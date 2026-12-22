@@ -4,17 +4,17 @@ Automated hardening script benchmark and upgrade history across Ethan Ho (`eth00
 
 | Image | OS | Baseline | Forensics | `ccp-script.sh` Only | Final Manual Score | Script Version |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **MSF24 Ubuntu 22** *(Mock Semifinals 2024)* | Ubuntu 22.04.3 LTS | `0 / 100` | `4 / 4` (`20 pts`) | `20 / 44` (`44 pts` gained / `39` net w/ Kibana ENOSPC) | **`32 / 44` (`74 / 100 pts`, `0` penalties)** | v2.7.0 → **v2.8.0** |
+| **MSF24 Ubuntu 22** *(Mock Semifinals 2024)* | Ubuntu 22.04.3 LTS | `0 / 100` | `4 / 4` (`20 pts`) | `20 / 44` (`44 pts` gained / `39` net w/ Kibana ENOSPC) | **`35 / 44` (`80 / 100 pts`, `0` penalties)** | v2.7.0 → **v2.9.0** |
 | **System Hardening 7** (`roo-server`) | Ubuntu 22.04 LTS | `0 / 100` | `5 / 5` (`50 pts`) | `13 / 17` (`82 pts` pre-reboot / `70 pts` post-reboot) | **`17 / 17` (`100 / 100 pts`)** | v2.5.0 → **v2.7.0** *(rebased on repo v2.6.0 `47d6785`)* |
 | **System Hardening 6** (`Narnia Server`) | Ubuntu 20.04.3 LTS | `0 / 100` | `5 / 5` (`35 pts`) | `10 / 24` (`53 pts`) | **`23 / 24` (`97 / 100 pts`)** | v2.4.0 → **v2.5.0** |
 
 ---
 
-# MSF24 Ubuntu 22 (Mock Semifinals 2024) — `ccp-script.sh` Report & v2.8.0 Upgrade
+# MSF24 Ubuntu 22 (Mock Semifinals 2024) — `ccp-script.sh` Report & v2.8.0 / v2.9.0 Upgrades
 
 **Image:** *MSF24 Ubuntu 22* (`Mock Semifinals 2024`, Ubuntu 22.04.3 LTS, kernel upgraded to `6.8.0-149-generic`, 20 GB disk)  
 **Scoring Engine:** Aeacus (`CSSClient.service`)  
-**Script Tested:** `ccp-script.sh` **v2.7.0** → upgraded to **v2.8.0**  
+**Script Tested:** `ccp-script.sh` **v2.7.0** → upgraded to **v2.8.0** → **v2.9.0**  
 **Snapshots:** `clean-baseline`, `post-forensics`
 
 ## Score Progression
@@ -24,9 +24,10 @@ Automated hardening script benchmark and upgrade history across Ethan Ho (`eth00
 | Baseline (boot) | `0 / 44` | `0` | `0 / 100` | — |
 | Phase 1: Forensics Questions (read-only) | `4 / 44` | `0` | `20 / 100` | `+4 items / +20 pts` |
 | Phase 2: `ccp-script.sh` **v2.7.0 only** | `20 / 44` | `1` (`-5 pts`, Kibana ENOSPC) | `39 / 100` *(44 gained)* | **`+16 vulns / +24 pts` gained** |
-| Phase 4: Manual Remediation & Reboot Verify | **`32 / 44`** | **`0`** | **`74 / 100`** | **`+12 vulns / +30 pts` (+5 penalty cleared)** |
+| Phase 4: Manual Remediation & Reboot Verify | `32 / 44` | `0` | `74 / 100` | `+12 vulns / +30 pts` (+5 penalty cleared) |
+| Phase 4b: General-Gaps Sweep (`v2.9.0` targets) | **`35 / 44`** | **`0`** | **`80 / 100`** | **`+3 vulns / +6 pts`** |
 
-> **Final Verified Score (post-reboot):** **`74 / 100 pts`** (`32 / 44` issues fixed, `0` penalties, all 12 services active: `ssh`, `smbd`, `nmbd`, `nginx`, `elasticsearch`, `kibana`, `logstash`, `filebeat`, `ufw`, `auditd`, `rsyslog`, `CSSClient`). `12` items (`26 pts`) remain unresolved (`/opt/aeacus/` internals were not inspected).
+> **Final Verified Score:** **`80 / 100 pts`** (`35 / 44` issues fixed, `0` penalties, all 12 services active: `ssh`, `smbd`, `nmbd`, `nginx`, `elasticsearch`, `kibana`, `logstash`, `filebeat`, `ufw`, `auditd`, `rsyslog`, `CSSClient`). `9` items (`20 pts`) remain unresolved (`/opt/aeacus/` internals were not inspected; stopped before chasing niche ELK-only edge cases).
 
 ---
 
@@ -126,6 +127,34 @@ NEW_PASSWORD="MsfStrong!2026#9"
   - `[INFO] Pending APT upgrades (simulated dist-upgrade): 0`
   - **Zero** `/opt/aeacus` media false positives, **zero** Kibana `node` listener false positives, **zero** `/usr/sbin/ufw` false positives, **zero** `sed:` errors.
   - Summary: `CRITICAL: 11 | HIGH: 4 | WARN: 9 | FIXED: 0 | INFO: 26` (down from `CRITICAL: 17 | HIGH: 42 | WARN: 29`).
+
+## Phase 4b: General-Gaps Sweep (`74` → **`80 / 100 pts`**, `0` penalties)
+
+### Newly Scored Vulnerabilities (`+3 vulns / +6 pts`)
+- `Firefox checks the current validity of certificates` — **1 pt** (re-enabled `user_pref("security.OCSP.enabled", 1);` in `joy`'s `prefs.js`, and fixed `/etc/firefox/policies` `0750→0755` & `policies.json` `0640→0644` hidden by `umask 027`)
+- `Samba encryption is required` — **2 pts** (added `smb encrypt = required` under `[global]` in `/etc/samba/smb.conf`)
+- `Filebeat system logs module enabled` — **3 pts** (`filebeat modules enable system`)
+
+### Extra General Hardening Applied (0 Penalties, Not Separately Scored)
+- Re-enabled disabled AppArmor profile `/etc/apparmor.d/disable/usr.sbin.rsyslogd` (`apparmor_parser -r` + `aa-enforce`, `rsyslog` active)
+- Disabled `apport` (`/etc/default/apport` `enabled=0` + disabled `apport.service`/`apport-autoreport.{timer,path}`/`whoopsie.path`/`kerneloops.service`) so `fs.suid_dumpable = 0` persists across reboots
+- Configured world-readable GNOME `dconf` screen-lock defaults (`idle-delay=300`, `lock-enabled=true`, `lock-delay=0`) + GDM3 `disable-user-list=true`, removed `joy` from `lxd`, set Samba `server signing = mandatory` & `[train]` `read only = yes`
+- Enabled Filebeat `auditd` module, Kibana `csp.strict: true` / `telemetry.enabled: false` / `xpack.security.session.idleTimeout: "15m"`, disabled deprecated ES `kibana` user (reverted Logstash `ES_PWD` placeholder after `logstash-keystore` rejected empty password)
+- Purged `openvpn`, `cups`, `cups-browsed`, `avahi-daemon`; enabled `${distro_id}:${distro_codename}-updates` in `50unattended-upgrades` and `pam_wheel.so use_uid group=sudo` in `/etc/pam.d/su`
+
+## `ccp-script.sh` v2.9.0 Upgrades (General, Reusable Fixes)
+
+1. **Firefox `policies.json` / Chromium policy `umask 027` fix + OCSP check (`sec_browser()`):** Explicitly sets `chmod 755` on policy dirs and `chmod 644` on `policies.json` / `cp-super-policy.json` (both on create and when auditing existing restricted perms); detects and fixes `security.OCSP.enabled` `0` → `1` in user/system `prefs.js`/`user.js` (preserving owner/mode) and locks `security.OCSP.enabled: 1` in generated `policies.json`.
+2. **`dconf` `umask 027` permission fix (`sec_desktop()`):** Explicitly sets `chmod 755` on `/etc/dconf/{profile,db,db/local.d,db/local.d/locks}` and `chmod 644` on generated drop-ins and compiled `/etc/dconf/db/local`.
+3. **Samba encryption enforcement (`sec_apps()`):** Checks for `smb encrypt = required` (or `mandatory`) and offers to set it under `[global]` with `testparm -s` + `restart_or_rollback smbd`.
+4. **Filebeat `system` logs module (`sec_apps()`):** Detects `/etc/filebeat/modules.d/system.yml.disabled` (when `system.yml` is absent) and offers to run `filebeat modules enable system`, `filebeat test config`, and `restart_or_rollback filebeat`.
+5. **Persistent `fs.suid_dumpable=0` via `apport` check (`sec_kernel()`):** Warns when `/etc/default/apport` has `enabled=1` and offers to disable `apport` and its timers/paths.
+6. **Disabled AppArmor profile detection (`sec_apparmor()`):** Scans `/etc/apparmor.d/disable/*` symlinks and offers to remove them, reload via `apparmor_parser -r`, and enforce via `aa-enforce`.
+
+### Verification of `ccp-script.sh` v2.9.0 on MSF24 Ubuntu 22
+- `bash -n /tmp/ccp-script-v290.sh` → **`BASH_N_OK`**
+- `sed` OCSP regex self-test → `user_pref("security.OCSP.enabled", 1);`
+- `sudo bash /tmp/ccp-script-v290.sh --audit --no-color --only apps,kernel,apparmor,desktop,browser --readme /opt/aeacus/assets/ReadMe.html` → **`AUDIT_RC=0`**, `CRITICAL: 0 | HIGH: 0 | WARN: 1 | FIXED: 0 | INFO: 4` (only finding: 2 LibreOffice profiles in complain mode).
 
 ---
 
