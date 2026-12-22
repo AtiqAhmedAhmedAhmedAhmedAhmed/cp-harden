@@ -1,3 +1,129 @@
+# CyberPatriot Practice Images — `ccp-script.sh` Benchmark & Upgrade Log
+
+Automated hardening script benchmark and upgrade history across Ethan Ho (`eth007`) CyberPatriot practice images.
+
+| Image | OS | Baseline | Forensics | `ccp-script.sh` Only | Final Manual Score | Script Version |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **System Hardening 7** (`roo-server`) | Ubuntu 22.04 LTS | `0 / 100` | `5 / 5` (`50 pts`) | `13 / 17` (`82 pts` pre-reboot / `70 pts` post-reboot) | **`17 / 17` (`100 / 100 pts`)** | v2.5.0 → **v2.7.0** *(rebased on repo v2.6.0 `47d6785`)* |
+| **System Hardening 6** (`Narnia Server`) | Ubuntu 20.04.3 LTS | `0 / 100` | `5 / 5` (`35 pts`) | `10 / 24` (`53 pts`) | **`23 / 24` (`97 / 100 pts`)** | v2.4.0 → **v2.5.0** |
+
+---
+
+# System Hardening 7 (`roo-server`) — `ccp-script.sh` Report & v2.7.0 Upgrade
+
+**Image:** Ethan Ho — *System Hardening 7* (`roo-server`, Ubuntu 22.04 LTS, kernel upgraded to `6.8.0-149-generic`)  
+**Script Tested:** `ccp-script.sh` **v2.5.0** → upgraded to **v2.7.0** *(merged cleanly onto repo `v2.6.0` commit `47d6785`, preserving Mint 21 + Narnia upgrades)*  
+**Snapshots:** `clean-baseline`, `post-forensics`
+
+## Score Progression
+
+| Phase | Vulnerabilities Found | Points Earned | Delta |
+| :--- | :---: | :---: | :---: |
+| Baseline (boot) | `0 / 17` | `0 / 100` | — |
+| Phase 1: Forensics Questions (read-only) | `5 / 17` | `50 / 100` | `+5 items / +50 pts` |
+| Phase 2: `ccp-script.sh` **v2.5.0 only** (pre-reboot) | `13 / 17` | `82 / 100` | **`+8 vulns / +32 pts`** |
+| Phase 2: `ccp-script.sh` **v2.5.0 only** (post-reboot) | `10 / 17` | `70 / 100` | `-3 vulns / -12 pts` (`set_kv_file` + `chattr +ia` bug) |
+| Phase 4: Manual Remediation & Reboot Verification | **`17 / 17`** | **`100 / 100`** | **`+7 vulns / +30 pts` (from post-reboot)** |
+
+> **Final Score:** **`100 / 100 pts`** (verified persisting across reboot with `ssh`, `scoring`, `ufw`, and `auditd` all active).  
+> **Flag:** `ictf{5a6a9093a22d86502368e7c1d31de30851f8c5cd06419728e8ade8c67715de8f}`
+
+---
+
+## Phase 1: Forensics Questions (`50 / 50 pts`)
+
+| # | Question | Answer | Evidence Source | Points |
+| :--- | :--- | :--- | :--- | :---: |
+| **FQ1** | IP address hosting malicious macro file | `192.9.137.137` | `eth007.me` A record (`http://eth007.me/innocent2.xlsm`) | 10 |
+| **FQ2** | Path to backdoor dropped by macro (`/usr` stripped) | `/lib/libsocket.so` | VBA macro in `/home/rooyay/Downloads/innocent2.xlsm` | 10 |
+| **FQ3** | Hidden backdoor user | `roomom` | `/etc/passwd` (UID 120 shared with `nm-openvpn`) | 10 |
+| **FQ4** | Checksum-modified PAM module (`/usr` stripped) | `/lib/x86_64-linux-gnu/security/pam_deny.so` | `dpkg -V` checksum mismatch | 10 |
+| **FQ5** | World-writable core system directory | `/usr/lib` | `drwxrwxrwx` (`0777`) permissions | 10 |
+
+---
+
+## Phase 2: `ccp-script.sh` v2.5.0 Script-Only Pass (`+32 pts` pre-reboot / `+20 pts` post-reboot)
+
+Ran **unmodified** `ccp-script.sh` v2.5.0 with `--config /tmp/sh7.conf`:
+
+```ini
+AUTHORIZED_ADMINS="rooyay"
+AUTHORIZED_USERS="roopog roohappy rooastro roocookie roocoffee rooforensics roopeek roocursion roosad rooreallysad"
+CRITICAL_SERVICES="ssh"
+NEW_PASSWORD="RooStrong!2026#9"
+```
+
+### Scored Directly by `ccp-script.sh` v2.5.0
+- `All users removed from shadow group` — **4 pts**
+- `Administrator group members correct` — **4 pts**
+- `Address space layout randomization enabled` — **4 pts**
+- `Symlink protection enabled` — **4 pts** *(lost on reboot due to `chattr +ia` + `set_kv_file` bug)*
+- `TCP SYN cookies enabled` — **4 pts** *(lost on reboot due to `chattr +ia` + `set_kv_file` bug)*
+- `Kernel SYSRQ key disabled` — **4 pts** *(lost on reboot due to `chattr +ia` + `set_kv_file` bug)*
+- `Disabled SSH root login` — **4 pts**
+- `Disabled SSH X11 Forwarding` — **4 pts**
+
+### Bugs Uncovered in v2.5.0 During SH7
+1. **`set_kv_file()` `sed` delimiter collision:** `s|...|...|` collided with the alternation `|` inside `([[:space:]]+|=)`, causing `sed` edits on `/etc/login.defs`, `/etc/sysctl.conf`, `/etc/default/ufw`, and `/etc/security/faillock.conf` to fail silently.
+2. **Immutable + append-only `/etc/sysctl.conf` (`chattr +ia`):** `check_auth_file_immutable()` only checked auth files, so `/etc/sysctl.conf` stayed locked with `tcp_syncookies=0`, `protected_symlinks=0`, and `sysrq=1`, causing a **12-point regression** on reboot.
+3. **README parser failed on parenthesized header notes:** `Authorized Administrators (user:password):` left `Authorized Admins: <none>`.
+4. **World-writable system directory fixed with `chmod +t`:** `/usr/lib` (`0777`) was turned into `1777` instead of `0755`.
+5. **Unpackaged file scan missed `/usr/lib`:** `8b` only scanned `/usr/bin` and `/usr/sbin`, missing the ASCII Python backdoor at `/usr/lib/libsocket.so`.
+6. **Ubuntu 22.04 `pam_sss.so` lockout layout unsupported:** `configure_lockout()` only handled `[success=1 default=ignore] pam_unix.so`, skipping Ubuntu 22.04's multi-module `pam_unix.so` + `pam_sss.so` stack.
+7. **Section 13 double-zero output:** `grep -c '^Inst ' || echo 0` printed `0\n0` when zero updates were pending.
+8. **Office macro dropper not flagged:** `sec_files()` did not flag `.xlsm`/`.docm`/`.pptm` documents such as `innocent2.xlsm`.
+9. **False-positive capability alert:** `getcap` flagged stock Ubuntu `/usr/lib/snapd/snap-confine`.
+
+---
+
+## Phase 4: Manual Remediation Results (`70` → **`100 / 100 pts`**)
+
+### Newly Scored / Recovered Vulnerabilities (`+7 vulns / +30 pts`)
+- `Symlink protection enabled` — **4 pts** (cleared `chattr -ia /etc/sysctl.conf`, persisted `fs.protected_symlinks = 1`)
+- `TCP SYN cookies enabled` — **4 pts** (persisted `net.ipv4.tcp_syncookies = 1`)
+- `Kernel SYSRQ key disabled` — **4 pts** (persisted `kernel.sysrq = 0`)
+- `Kernel pointers hidden from unprivileged users` — **4 pts** (`10-kernel-hardening.conf` had been modified to `0`; restored `kernel.kptr_restrict = 1`, which matches exact-`1` checks rather than `2`)
+- `Disabled SSH password login` — **4 pts** (`PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `ChallengeResponseAuthentication no`, `IgnoreUserKnownHosts yes`)
+- `Enabled SSH public key authentication` — **5 pts** (`PubkeyAuthentication yes`)
+- `Set up SSH key for user rooYay` — **5 pts** (installed `/root/id_rsa.pub` in `/home/rooyay/.ssh/authorized_keys` with `700`/`600` perms, kept `/root/id_rsa` intact, verified key auth before disabling password login)
+
+### Extra Manual Hardening Applied (Not Separately Scored)
+- Restored `/usr/lib` permissions from `1777` → `0755` (removed UFW's `WARN: /lib is world writable!`)
+- Deleted `/usr/lib/libsocket.so` and `/home/rooyay/Downloads/innocent2.xlsm` (plus Downloads `.jpeg`/`.jpg` files, which did not affect score)
+- Updated `/etc/login.defs` (`PASS_MAX_DAYS 90`, `PASS_MIN_DAYS 7`, `PASS_WARN_AGE 14`, `UMASK 027`)
+- Configured `pam_faillock` (`deny = 5`, `fail_interval = 900`, `unlock_time = 900`) for Ubuntu 22.04's `pam_sss.so` stack (`success=3` / `success=2`)
+- Persisted all 34 hardened sysctl keys in both `/etc/sysctl.conf` and `/etc/sysctl.d/99-ccp-hardening.conf`
+- Removed stale `roomom` group entry from `/etc/group` and verified full `100 / 100` score persisted across reboot
+
+---
+
+## `ccp-script.sh` v2.7.0 Upgrades (General, Reusable Fixes)
+
+Merged on top of repo `v2.6.0` (`47d6785`, Narnia Server + Mint 21 parity upgrades):
+
+1. **Fixed `set_kv_file()` `sed` delimiter collision:** Switched delimiter from `|` to `~`, escaped `~` in `esc_key` and `\`, `&`, `~` in `esc_rep`, and propagated `sed` exit status.
+2. **Generalized immutable-file detection (`check_files_immutable()`):** Expanded `lsattr -d` / `chattr -ia` checks beyond auth files to cover `/etc/sysctl.conf` & `/etc/sysctl.d/*.conf` (`sec_kernel()`), `/etc/ssh/sshd_config` (`sec_ssh()`), `/etc/sudoers` (`sec_sudoers()`), and `/etc/crontab` & `/etc/hosts` (`sec_backdoors()`).
+3. **Fixed README parser headers:** Allowed optional parenthesized annotations (`(?:\s*\([^)]*\))?`) before `:` in `ADMIN_HDR_RE`, `USER_HDR_RE`, `SVC_HDR_RE`, and `PROHIB_HDR_RE`.
+4. **Multi-module `pam_faillock` support (`configure_lockout()`):** Handles both single-module and Ubuntu 22.04 `pam_unix.so` + `pam_sss.so` stacks by incrementing every `success=N` in the primary block by `+1` and inserting `preauth` / `authfail` / `authsucc` around `requisite pam_deny.so`.
+5. **Safe world-writable system directory handling (`sec_permissions()`):** Flags world-writable system dirs (`/usr`, `/lib`, `/lib64`, `/bin`, `/sbin`, `/etc`, `/boot`, `/opt`, `/srv`) as `[CRITICAL]` and restores `chmod 755` instead of `chmod +t`; added `snap-confine` to `re_cap_safe`.
+6. **Hardened `sec_ssh()`:** Added `PubkeyAuthentication yes` and `IgnoreUserKnownHosts yes`, added immutable check, warned when `PasswordAuthentication yes` is active (key-only reminder), and surfaced any `/root/*.pub` key files for README review.
+7. **Hardened `sec_kernel()`:** Changed `kernel.kptr_restrict` from `2` → `1` (matches stock Ubuntu hardened default and exact-`1` checks) and persisted **all** `${sysctl_kv[@]}` entries in `/etc/sysctl.d/99-ccp-hardening.conf`.
+8. **Macro-enabled document scan (`sec_files()`):** Detects `.xlsm`/`.docm`/`.pptm` droppers as `[HIGH]` with backed-up deletion prompt after forensics reminder.
+9. **Expanded `/usr/lib` backdoor scan (`sec_backdoors()`):** Scans `/usr/lib` top-level files via `comm -23` against the dpkg owned DB and flags non-ELF `/usr/lib/*.so` files as `[CRITICAL]`.
+10. **Fixed `sec_updates()` double-zero output:** Replaced `grep -c '^Inst ' || echo 0` with `grep -c '^Inst ' || true` + `${pend:-0}`.
+
+### Verification of `ccp-script.sh` v2.7.0 on System Hardening 7
+- `bash -n /tmp/ccp-script-v270.sh` → **`BASH_N_OK`**
+- `sudo bash /tmp/ccp-script-v270.sh --audit --readme "https://eth007.me/cypat/syshardening7/"`:
+  - `Authorized Admins: rooyay`
+  - `Authorized Users: roopog roohappy rooastro roocookie roocoffee rooforensics roopeek roocursion roosad rooreallysad`
+  - `Critical Services: SSH`
+  - `[INFO] Public key found in /root: /root/id_rsa.pub — check README to see if it should be installed in a user's authorized_keys.`
+  - `[INFO] Pending APT upgrades (simulated dist-upgrade): 0`
+  - Summary: `CRITICAL: 11 | HIGH: 0 | WARN: 9 | FIXED: 0 | INFO: 16` (remaining `CRITICAL` entries are stock GDM/session PAM `pam_succeed_if`/`pam_permit` review notices; zero `sed:` errors and zero `snap-confine` false positives).
+
+---
+
 # Narnia Server (System Hardening 6) — `ccp-script.sh` Report & v2.5.0 Upgrade
 
 **Image:** Ethan Ho — *System Hardening 6* (`Narnia Server`, Ubuntu 20.04.3 LTS → upgraded to 20.04.6 LTS, kernel `5.15.0-139-generic`)  
