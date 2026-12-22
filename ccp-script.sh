@@ -28,7 +28,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.11.0"
+SCRIPT_VERSION="2.12.0"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -62,15 +62,18 @@ FTP_ANON_ROOT=""
 NEW_PASSWORD=""
 EXTRA_PORTS=""
 README_LOADED=0
-README_HOSTS=""
 
 # OS detection state (Mint 20-22, Debian 11-12, Ubuntu 20.04-24.04)
 OS_ID="unknown"
 OS_PRETTY="Unknown Linux"
+# shellcheck disable=SC2034
 OS_CODENAME=""
+# shellcheck disable=SC2034
 UBUNTU_CODENAME=""
 IS_MINT=0
+# shellcheck disable=SC2034
 IS_DEBIAN=0
+# shellcheck disable=SC2034
 IS_UBUNTU=0
 DESKTOP="none"
 DISPLAY_MANAGER="none"
@@ -79,9 +82,12 @@ detect_os() {
   if [[ -f /etc/os-release ]]; then
     OS_ID="$(awk -F= '/^ID=/{gsub(/"/,"",$2); print tolower($2)}' /etc/os-release 2>/dev/null | head -n1 || echo unknown)"
     OS_PRETTY="$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null | head -n1 || echo "Unknown Linux")"
+# shellcheck disable=SC2034
     OS_CODENAME="$(awk -F= '/^VERSION_CODENAME=/{gsub(/"/,"",$2); print tolower($2)}' /etc/os-release 2>/dev/null | head -n1 || true)"
+    # shellcheck disable=SC2034
     UBUNTU_CODENAME="$(awk -F= '/^UBUNTU_CODENAME=/{gsub(/"/,"",$2); print tolower($2)}' /etc/os-release 2>/dev/null | head -n1 || true)"
   fi
+  # shellcheck disable=SC2034
   case "$OS_ID" in
     linuxmint) IS_MINT=1 ;;
     debian)    IS_DEBIAN=1 ;;
@@ -230,11 +236,15 @@ SECTIONS=(
 # -----------------------------------------------------------------------------
 setup_colors() {
   if [[ -t 1 && $NO_COLOR -eq 0 ]]; then
+    # shellcheck disable=SC2034
     C_RED=$'\e[31m'; C_GRN=$'\e[32m'; C_YLW=$'\e[33m'
+    # shellcheck disable=SC2034
     C_BLU=$'\e[34m'; C_MAG=$'\e[35m'; C_CYN=$'\e[36m'
     C_BLD=$'\e[1m';  C_DIM=$'\e[2m';  C_RST=$'\e[0m'
   else
-    C_RED=""; C_GRN=""; C_YLW=""; C_BLU=""; C_MAG=""; C_CYN=""
+    C_RED=""; C_GRN=""; C_YLW=""; C_BLU=""; C_CYN=""
+    # shellcheck disable=SC2034
+    C_MAG=""
     C_BLD=""; C_DIM=""; C_RST=""
   fi
 }
@@ -377,7 +387,7 @@ in_list() {
 }
 
 pkg_installed() {
-  dpkg-query -W -f='${Status}\n' "$1" 2>/dev/null | grep -qx 'install ok installed'
+  grep -qx 'install ok installed' < <(dpkg-query -W -f='${Status}\n' "$1" 2>/dev/null)
 }
 
 apt_update_once() {
@@ -1609,7 +1619,7 @@ sec_users() {
     done
     if [[ "$grp" == "sudo" ]]; then
       for m in $AUTHORIZED_ADMINS; do
-        if id "$m" >/dev/null 2>&1 && ! id -nG "$m" 2>/dev/null | tr ' ' '\n' | grep -qx 'sudo'; then
+        if id "$m" >/dev/null 2>&1 && ! grep -qx 'sudo' < <(id -nG "$m" 2>/dev/null | tr ' ' '\n'); then
           finding WARN "Authorized admin '$m' is missing from group 'sudo'."
           if ask_yes_no "Add '$m' to group 'sudo'?"; then
             backup_file /etc/group
@@ -1714,7 +1724,7 @@ sec_users() {
           finding WARN "README requests adding '$gu' to group '$gg', but user '$gu' does not exist."
           continue
         fi
-        if id -nG "$gu" 2>/dev/null | tr ' ' '\n' | grep -qx "$gg"; then
+        if grep -qx "$gg" < <(id -nG "$gu" 2>/dev/null | tr ' ' '\n'); then
           already+=("$gu")
         else
           in_list "$gu" "${to_add[*]:-}" || to_add+=("$gu")
@@ -1770,7 +1780,7 @@ sec_users() {
     fi
     if [[ -z "${SUDO_USER:-}" || "$SUDO_USER" == "root" ]]; then
       finding SKIP "Refusing to lock root because script was not run via sudo."
-    elif ! id -nG "$SUDO_USER" 2>/dev/null | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel'; then
+    elif ! grep -qxE 'sudo|admin|wheel' < <(id -nG "$SUDO_USER" 2>/dev/null | tr ' ' '\n'); then
       finding SKIP "Refusing to lock root because $SUDO_USER is not in sudo/admin/wheel."
     elif ask_yes_no "Lock the root password (passwd -l root)?"; then
       backup_file /etc/shadow
@@ -2107,7 +2117,7 @@ sec_sudoers() {
     done
   fi
 
-  local changed=0 tmp bad_lines line who
+  local tmp bad_lines line who
   for f in "${files[@]}"; do
     [[ -f "$f" ]] || continue
     # Check NOPASSWD, !authenticate, dangerous Defaults
@@ -2126,7 +2136,6 @@ sec_sudoers() {
           cat "$tmp" > "$f"
           chmod 440 "$f"
           finding FIXED "Sanitized $f (validated with visudo -cf)."
-          changed=1
         else
           finding CRITICAL "Proposed edit to $f failed visudo -cf — skipped!"
         fi
@@ -2413,11 +2422,11 @@ sec_firewall() {
 
   if [[ $ufw_active -eq 0 ]]; then
     finding HIGH "UFW firewall is NOT active."
-  elif ! printf '%s\n' "$ufw_out" | grep -q 'Default: deny (incoming)'; then
+  elif ! grep -q 'Default: deny (incoming)' <<< "$ufw_out"; then
     finding HIGH "UFW default incoming policy is NOT deny!"
   fi
 
-  if [[ $ufw_active -eq 0 ]] || ! printf '%s\n' "$ufw_out" | grep -q 'Default: deny (incoming)'; then
+  if [[ $ufw_active -eq 0 ]] || ! grep -q 'Default: deny (incoming)' <<< "$ufw_out"; then
     if ask_yes_no "Enforce UFW default deny incoming, allow outgoing, and allow critical ports (${allow_ports:-none})?"; then
       ufw default deny incoming >/dev/null 2>&1 || true
       ufw default allow outgoing >/dev/null 2>&1 || true
@@ -2431,7 +2440,7 @@ sec_firewall() {
     fi
   else
     # Active with deny incoming — ensure logging on and check critical ports + rogue rules
-    if ! printf '%s\n' "$ufw_out" | grep -q '^Logging: on'; then
+    if ! grep -q '^Logging: on' <<< "$ufw_out"; then
       finding WARN "UFW logging is disabled."
       if ask_yes_no "Enable UFW logging (ufw logging on)?"; then
         ufw logging on >/dev/null 2>&1 && finding FIXED "Enabled UFW logging."
@@ -2439,7 +2448,7 @@ sec_firewall() {
     fi
     for p in $allow_ports; do
       local pnum="${p%%/*}"
-      if ! ufw status 2>/dev/null | grep -qE "(^|[[:space:]])${pnum}(/| |\$)"; then
+      if ! grep -qE "(^|[[:space:]])${pnum}(/| |\$)" < <(ufw status 2>/dev/null); then
         finding WARN "Critical service port $p may not be allowed in UFW."
         if ask_yes_no "Allow critical port $p in UFW?"; then
           ufw allow "$p" >/dev/null 2>&1 && finding FIXED "Allowed $p in UFW."
@@ -3079,17 +3088,42 @@ PYALIAS
   if is_critical_service bind9 && [[ -f /etc/bind/named.conf.options ]]; then
     if grep -rqE 'allow-transfer[[:space:]]*\{[[:space:]]*any' /etc/bind/ 2>/dev/null; then
       finding HIGH "Bind9 allows zone transfers to 'any'!"
+      if ask_yes_no "Restrict Bind9 allow-transfer from 'any' to 'none' in /etc/bind/named.conf*?"; then
+        local _bf _btmp
+        for _bf in /etc/bind/named.conf /etc/bind/named.conf.options /etc/bind/named.conf.local; do
+          [[ -f "$_bf" ]] || continue
+          grep -qE 'allow-transfer[[:space:]]*\{[[:space:]]*any' "$_bf" || continue
+          _btmp="$(mktemp)"
+          cp -a "$_bf" "$_btmp"
+          sed -i -E 's/(allow-transfer[[:space:]]*\{[[:space:]]*)any/\1none/g' "$_btmp"
+          if ! command -v named-checkconf >/dev/null 2>&1 || named-checkconf "$_btmp" >/dev/null 2>&1; then
+            backup_file "$_bf"
+            cat "$_btmp" > "$_bf"
+            rm -f "$_btmp"
+            finding FIXED "Restricted allow-transfer to 'none' in $_bf."
+          else
+            rm -f "$_btmp"
+            finding CRITICAL "named-checkconf failed on staged $_bf — left untouched!"
+          fi
+        done
+        restart_or_rollback bind9 /etc/bind/named.conf.options || restart_or_rollback named /etc/bind/named.conf.options || true
+      fi
     fi
     if ! grep -qE 'version[[:space:]]+"none";' /etc/bind/named.conf.options; then
       if ask_yes_no "Add 'version \"none\";' and 'allow-transfer { none; };' to Bind9 named.conf.options?"; then
-        backup_file /etc/bind/named.conf.options
-        sed -i -E '/options[[:space:]]*\{/a \\tversion "none";\n\tallow-transfer { none; };' /etc/bind/named.conf.options
-        if command -v named-checkconf >/dev/null 2>&1 && named-checkconf >/dev/null 2>&1; then
+        local _btmp2
+        _btmp2="$(mktemp)"
+        cp -a /etc/bind/named.conf.options "$_btmp2"
+        sed -i -E '/options[[:space:]]*\{/a \\tversion "none";\n\tallow-transfer { none; };' "$_btmp2"
+        if ! command -v named-checkconf >/dev/null 2>&1 || named-checkconf "$_btmp2" >/dev/null 2>&1; then
+          backup_file /etc/bind/named.conf.options
+          cat "$_btmp2" > /etc/bind/named.conf.options
+          rm -f "$_btmp2"
           restart_or_rollback bind9 /etc/bind/named.conf.options || restart_or_rollback named /etc/bind/named.conf.options || true
           finding FIXED "Hardened Bind9."
         else
-          restore_backup /etc/bind/named.conf.options
-          finding CRITICAL "named-checkconf failed — rolled back!"
+          rm -f "$_btmp2"
+          finding CRITICAL "named-checkconf failed on staged named.conf.options — left untouched!"
         fi
       fi
     fi
@@ -3163,19 +3197,63 @@ PYALIAS
   done
 
   # PostgreSQL
-  if is_critical_service postgresql; then
-    if grep -rnE '^[[:space:]]*[^#].*[[:space:]]trust([[:space:]]|$)' /etc/postgresql/ 2>/dev/null | head -n 5 | grep -q .; then
-      finding HIGH "PostgreSQL pg_hba.conf contains 'trust' authentication — change to scram-sha-256 or md5!"
+  if is_critical_service postgresql || [[ -d /etc/postgresql ]]; then
+    local _pg_hba _pg_conf _pg_changed=0
+    for _pg_hba in /etc/postgresql/*/*/pg_hba.conf; do
+      [[ -f "$_pg_hba" ]] || continue
+      if grep -qE '^[[:space:]]*[^#].*[[:space:]]trust([[:space:]]|$)' "$_pg_hba"; then
+        finding HIGH "PostgreSQL $_pg_hba contains 'trust' authentication!"
+        if ask_yes_no "Replace 'trust' with 'scram-sha-256' in $_pg_hba?"; then
+          backup_file "$_pg_hba"
+          sed -i -E '/^[[:space:]]*[^#]/ s/([[:space:]])trust([[:space:]]|$)/\1scram-sha-256\2/g' "$_pg_hba"
+          _pg_changed=1
+          finding FIXED "Replaced 'trust' with 'scram-sha-256' in $_pg_hba."
+        fi
+      fi
+    done
+    for _pg_conf in /etc/postgresql/*/*/postgresql.conf; do
+      [[ -f "$_pg_conf" ]] || continue
+      if grep -qE "^[[:space:]]*listen_addresses[[:space:]]*=[[:space:]]*'\\*'" "$_pg_conf"; then
+        finding WARN "PostgreSQL $_pg_conf listens on all interfaces ('*')."
+        if ask_yes_no "Restrict listen_addresses to 'localhost' in $_pg_conf?"; then
+          backup_file "$_pg_conf"
+          sed -i -E "s~^[[:space:]]*listen_addresses[[:space:]]*=.*~listen_addresses = 'localhost'~" "$_pg_conf"
+          _pg_changed=1
+          finding FIXED "Bound PostgreSQL listen_addresses to 'localhost' in $_pg_conf."
+        fi
+      fi
+    done
+    if [[ $_pg_changed -eq 1 ]] && unit_active postgresql; then
+      restart_or_rollback postgresql
     fi
   fi
 
   # Docker
-  if command -v docker >/dev/null 2>&1; then
-    local dgrp
+  if command -v docker >/dev/null 2>&1 || [[ -f /etc/docker/daemon.json ]]; then
+    local dgrp du
     dgrp="$(getent group docker 2>/dev/null | cut -d: -f4 || true)"
-    [[ -n "$dgrp" ]] && finding WARN "Users in 'docker' group (root-equivalent): $dgrp"
-    if ss -tulnp 2>/dev/null | grep -q ':2375 '; then
+    if [[ -n "$dgrp" ]]; then
+      finding WARN "Users in 'docker' group (root-equivalent): $dgrp"
+      if [[ -n "$AUTHORIZED_ADMINS" ]]; then
+        for du in ${dgrp//,/ }; do
+          [[ -z "$du" ]] && continue
+          if ! in_list "$du" "$AUTHORIZED_ADMINS"; then
+            finding HIGH "Non-admin user '$du' is in root-equivalent 'docker' group!"
+            if ask_yes_no "Remove '$du' from 'docker' group (gpasswd -d)?" destructive; then
+              gpasswd -d "$du" docker >/dev/null 2>&1 && finding FIXED "Removed '$du' from docker group."
+            fi
+          fi
+        done
+      fi
+    fi
+    if grep -q ':2375 ' < <(ss -tulnp 2>/dev/null); then
       finding CRITICAL "Unencrypted Docker daemon exposed on TCP port 2375!"
+    fi
+    if [[ -f /etc/docker/daemon.json ]]; then
+      grep -q '"no-new-privileges"[[:space:]]*:[[:space:]]*true' /etc/docker/daemon.json \
+        || finding WARN "Docker daemon.json is missing '\"no-new-privileges\": true'."
+      grep -q '"icc"[[:space:]]*:[[:space:]]*false' /etc/docker/daemon.json \
+        || finding WARN "Docker daemon.json is missing '\"icc\": false'."
     fi
   fi
 }
@@ -4056,7 +4134,7 @@ sec_backdoors() {
   if command -v getfacl >/dev/null 2>&1; then
     local f
     for f in /etc/shadow /etc/passwd /etc/sudoers; do
-      if getfacl -p "$f" 2>/dev/null | grep -qE '^(user:[^:]+:|group:[^:]+:)'; then
+      if grep -qE '^(user:[^:]+:|group:[^:]+:)' < <(getfacl -p "$f" 2>/dev/null); then
         finding HIGH "Extra POSIX ACL entries found on $f!"
         if command -v setfacl >/dev/null 2>&1 && ask_yes_no "Strip extra ACLs from $f (setfacl -b)?" destructive; then
           setfacl -b "$f" 2>/dev/null && finding FIXED "Stripped ACLs from $f."
@@ -4120,24 +4198,24 @@ sec_updates() {
       [[ "$os_codename" == "bullseye" || "$os_codename" == "buster" || "$os_codename" == "stretch" ]] && comps="main contrib non-free"
       local missing_repos=() missing_desc=()
       if [[ "$os_codename" == "buster" || "$os_codename" == "stretch" ]]; then
-        if ! printf '%s\n' "$active_sources" | grep -qE "archive\.debian\.org/debian[[:space:]]+${os_codename}[[:space:]]"; then
+        if ! grep -qE "archive\.debian\.org/debian[[:space:]]+${os_codename}[[:space:]]" <<< "$active_sources"; then
           missing_repos+=("deb http://archive.debian.org/debian ${os_codename} ${comps}")
           missing_desc+=("${os_codename} (archive)")
         fi
-        if ! printf '%s\n' "$active_sources" | grep -qE "archive\.debian\.org/debian-security.*${os_codename}/updates"; then
+        if ! grep -qE "archive\.debian\.org/debian-security.*${os_codename}/updates" <<< "$active_sources"; then
           missing_repos+=("deb http://archive.debian.org/debian-security ${os_codename}/updates ${comps}")
           missing_desc+=("${os_codename}/updates (archive security)")
         fi
       else
-        if ! printf '%s\n' "$active_sources" | grep -qE "deb\.debian\.org/debian[[:space:]]+${os_codename}[[:space:]]"; then
+        if ! grep -qE "(deb\.debian\.org/debian/?[[:space:]]+${os_codename}\b|Suites:.*\b${os_codename}\b)" <<< "$active_sources"; then
           missing_repos+=("deb https://deb.debian.org/debian ${os_codename} ${comps}")
           missing_desc+=("${os_codename}")
         fi
-        if ! printf '%s\n' "$active_sources" | grep -qE "${os_codename}-updates"; then
+        if ! grep -qE "\b${os_codename}-updates\b" <<< "$active_sources"; then
           missing_repos+=("deb https://deb.debian.org/debian ${os_codename}-updates ${comps}")
           missing_desc+=("${os_codename}-updates")
         fi
-        if ! printf '%s\n' "$active_sources" | grep -qE "(security\.debian\.org|debian-security).*${os_codename}-security"; then
+        if ! grep -qE "((security\.debian\.org|debian-security).*\b${os_codename}-security\b|Suites:.*\b${os_codename}-security\b)" <<< "$active_sources"; then
           missing_repos+=("deb https://security.debian.org/debian-security ${os_codename}-security ${comps}")
           missing_desc+=("${os_codename}-security")
         fi
@@ -4161,11 +4239,11 @@ sec_updates() {
       local ucode="${ubuntu_codename:-$os_codename}"
       if [[ -n "$ucode" ]]; then
         local u_missing=() u_desc=()
-        if ! printf '%s\n' "$active_sources" | grep -qE "${ucode}-updates"; then
+        if ! grep -qE "\b${ucode}-updates\b" <<< "$active_sources"; then
           u_missing+=("deb http://archive.ubuntu.com/ubuntu ${ucode}-updates main restricted universe multiverse")
           u_desc+=("${ucode}-updates")
         fi
-        if ! printf '%s\n' "$active_sources" | grep -qE "${ucode}-security"; then
+        if ! grep -qE "\b${ucode}-security\b" <<< "$active_sources"; then
           u_missing+=("deb http://security.ubuntu.com/ubuntu ${ucode}-security main restricted universe multiverse")
           u_desc+=("${ucode}-security")
         fi
@@ -4185,7 +4263,7 @@ sec_updates() {
           fi
         fi
       fi
-      if [[ "$os_id" == "linuxmint" ]] && ! printf '%s\n' "$active_sources" | grep -qi 'packages\.linuxmint\.com'; then
+      if [[ "$os_id" == "linuxmint" ]] && ! grep -qi 'packages\.linuxmint\.com' <<< "$active_sources"; then
         finding WARN "Linux Mint repository (packages.linuxmint.com) not detected in APT sources — check Software Sources!"
       fi
     fi
