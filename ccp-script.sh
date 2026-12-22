@@ -293,7 +293,13 @@ ask_yes_no() {
     return 0
   fi
   local ans=""
-  read -r -p "${C_YLW}? ${prompt} [y/N]: ${C_RST}" ans </dev/tty || return 1
+  if [[ -t 0 ]]; then
+    read -r -p "${C_YLW}? ${prompt} [y/N]: ${C_RST}" ans || return 1
+  elif [[ -r /dev/tty ]]; then
+    read -r -p "${C_YLW}? ${prompt} [y/N]: ${C_RST}" ans </dev/tty || return 1
+  else
+    read -r ans || return 1
+  fi
   [[ "$ans" =~ ^[Yy]([Ee][Ss])?$ ]]
 }
 
