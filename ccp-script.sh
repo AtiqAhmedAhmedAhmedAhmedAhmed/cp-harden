@@ -27,7 +27,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.9.0"
+SCRIPT_VERSION="2.10.0"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -60,6 +60,7 @@ FTP_ANON_ROOT=""
 NEW_PASSWORD=""
 EXTRA_PORTS=""
 README_LOADED=0
+README_HOSTS=""
 
 # OS detection state (Mint 20-22, Debian 11-12, Ubuntu 20.04-24.04)
 OS_ID="unknown"
@@ -2054,7 +2055,12 @@ sec_sudoers() {
   if [[ -d /etc/sudoers.d ]]; then
     for f in /etc/sudoers.d/*; do
       [[ -f "$f" ]] || continue
-      case "${f##*/}" in README|*~|*.*) continue ;; esac
+      case "${f##*/}" in *~) continue ;; esac
+      if [[ "${f##*/}" == "README" ]]; then
+        grep -qE '(NOPASSWD:|!authenticate|!env_reset|LD_PRELOAD|LD_LIBRARY_PATH)' "$f" 2>/dev/null || continue
+      elif [[ "${f##*/}" == *.* ]]; then
+        continue
+      fi
       files+=("$f")
     done
   fi
@@ -2182,6 +2188,17 @@ sec_permissions() {
   done
   for f in /etc/ssh/ssh_host_*_key.pub; do
     [[ -f "$f" ]] && check_perm "$f" 644 root root
+  done
+  for f in /var/mail/*; do
+    [[ -f "$f" ]] || continue
+    local mmode
+    mmode="$(stat -c '%a' "$f" 2>/dev/null || echo 600)"
+    if (( 8#$mmode & 0077 )); then
+      finding HIGH "Mailbox file $f is group/world-accessible (mode $mmode; expected 600)."
+      if ask_yes_no "Tighten permissions on $f (chmod 600)?"; then
+        chmod 600 "$f" 2>/dev/null && finding FIXED "Set $f to 600."
+      fi
+    fi
   done
 
   # Home directory ownership and other-bits
@@ -3023,6 +3040,60 @@ PYALIAS
     fi
   fi
 
+  # Dovecot
+  if (is_critical_service dovecot || [[ -d /etc/dovecot/conf.d ]]) && [[ -f /etc/dovecot/conf.d/10-ssl.conf ]]; then
+    if grep -qE '^[[:space:]]*ssl[[:space:]]*=[[:space:]]*no' /etc/dovecot/conf.d/10-ssl.conf; then
+      finding HIGH "Dovecot SSL/TLS is disabled (ssl = no) in /etc/dovecot/conf.d/10-ssl.conf!"
+      if ask_yes_no "Enable required SSL/TLS in Dovecot (ssl = required, TLSv1.2+, disable_plaintext_auth = yes)?"; then
+        backup_file /etc/dovecot/conf.d/10-ssl.conf
+        sed -i -E 's/^[[:space:]]*ssl[[:space:]]*=[[:space:]]*no/ssl = required/' /etc/dovecot/conf.d/10-ssl.conf
+        if grep -qE '^#?[[:space:]]*ssl_min_protocol[[:space:]]*=' /etc/dovecot/conf.d/10-ssl.conf; then
+          sed -i -E 's/^#?[[:space:]]*ssl_min_protocol[[:space:]]*=.*/ssl_min_protocol = TLSv1.2/' /etc/dovecot/conf.d/10-ssl.conf
+        else
+          printf '\nssl_min_protocol = TLSv1.2\n' >> /etc/dovecot/conf.d/10-ssl.conf
+        fi
+        if [[ -f /etc/dovecot/conf.d/10-auth.conf ]]; then
+          backup_file /etc/dovecot/conf.d/10-auth.conf
+          sed -i -E 's/^#?[[:space:]]*disable_plaintext_auth[[:space:]]*=.*/disable_plaintext_auth = yes/' /etc/dovecot/conf.d/10-auth.conf
+        fi
+        restart_or_rollback dovecot /etc/dovecot/conf.d/10-ssl.conf
+        finding FIXED "Enabled required SSL/TLS (TLSv1.2+) and disabled plaintext auth in Dovecot."
+      fi
+    fi
+  fi
+
+  # Roundcube webmail
+  local rc_cfg="" rc_root=""
+  for rc_cfg in /var/www/html/config/config.inc.php /etc/roundcube/config.inc.php; do
+    [[ -f "$rc_cfg" ]] || continue
+    rc_root="$(dirname "$(dirname "$rc_cfg")")"
+    if [[ -d "$rc_root/installer" ]]; then
+      finding HIGH "Roundcube installer directory is still exposed: $rc_root/installer"
+      if ask_yes_no "Remove exposed Roundcube installer directory ($rc_root/installer)?" destructive; then
+        rm -rf "$rc_root/installer" && finding FIXED "Removed $rc_root/installer."
+      fi
+    fi
+    if grep -qE "\\\$config\['enable_installer'\][[:space:]]*=[[:space:]]*true" "$rc_cfg"; then
+      finding HIGH "Roundcube enable_installer is set to true in $rc_cfg!"
+      if ask_yes_no "Disable Roundcube installer in $rc_cfg?"; then
+        backup_file "$rc_cfg"
+        sed -i -E "s/(\\\$config\['enable_installer'\][[:space:]]*=[[:space:]]*)true/\1false/" "$rc_cfg"
+        finding FIXED "Set enable_installer = false in $rc_cfg."
+      fi
+    fi
+    if grep -qE "^[[:space:]]*\\\$config\['db_dsnw'\].*sqlite:.*mode=064[67]" "$rc_cfg"; then
+      finding HIGH "Roundcube SQLite DSN uses world-writable mode in $rc_cfg!"
+      if ask_yes_no "Tighten Roundcube SQLite DSN mode to 0640 in $rc_cfg?"; then
+        backup_file "$rc_cfg"
+        sed -i -E 's/mode=064[67]/mode=0640/g' "$rc_cfg"
+        finding FIXED "Tightened Roundcube SQLite DSN mode to 0640."
+      fi
+    fi
+    if grep -qE "\\\$config\['imap_host'\][[:space:]]*=[[:space:]]*'localhost:143'" "$rc_cfg"; then
+      finding WARN "Roundcube connects to IMAP over plaintext localhost:143 in $rc_cfg (enable ssl://localhost:993 if Dovecot SSL is active)."
+    fi
+  done
+
   # PostgreSQL
   if is_critical_service postgresql; then
     if grep -rnE '^[[:space:]]*[^#].*[[:space:]]trust([[:space:]]|$)' /etc/postgresql/ 2>/dev/null | head -n 5 | grep -q .; then
@@ -3397,6 +3468,7 @@ sec_files() {
        -o -name '.thunderbird' -o -name '.vscode' -o -name '.steam' \
        -o -name '.npm' -o -name '.cargo' -o -path '/srv/ftp' -o -path '/var/ftp' \
        -o -path '/opt/aeacus' -o -path '/opt/engine' \
+       -o -path '/var/www/html/plugins/newmail_notifier' \
        -o -ipath '*cyberpatriot*' \) -prune -o \
     -type f \( \
       -iname '*.mp3' -o -iname '*.mp4' -o -iname '*.m4v' -o -iname '*.m4a' \
@@ -3782,13 +3854,19 @@ sec_backdoors() {
   done
 
   # 7. Token-based /etc/hosts hijack check (catches hijacks on 127.0.1.1 too!)
+  # Collect legitimate service hostnames from README if available
+  local _rh_src="" _rh_extra=""
+  for _rh_src in "${README_ARG:-}" /opt/aeacus/assets/ReadMe.html /opt/engine/assets/ReadMe.html; do
+    [[ -n "$_rh_src" && -f "$_rh_src" ]] || continue
+    _rh_extra+=" $(grep -oE 'https?://[A-Za-z0-9._-]+' "$_rh_src" 2>/dev/null | sed -E 's~^https?://~~' | tr '\n' ' ' || true)"
+  done
   local hline htok bad_host re_hblank='^[[:space:]]*(#|$)' re_hallow='^(localhost(\.localdomain)?|ip6-.*)$'
   while IFS= read -r hline; do
     [[ "$hline" =~ $re_hblank ]] && continue
     bad_host=0
     for htok in $(printf '%s' "$hline" | awk '{for(i=2;i<=NF;i++) print $i}'); do
       [[ "$htok" == \#* ]] && break
-      if [[ ! "${htok,,}" =~ $re_hallow && "${htok,,}" != "${HOST_NAME,,}" && "${htok,,}" != "${HOST_FQDN,,}" ]]; then
+      if [[ ! "${htok,,}" =~ $re_hallow && "${htok,,}" != "${HOST_NAME,,}" && "${htok,,}" != "${HOST_FQDN,,}" && " ${_rh_extra,,} " != *" ${htok,,} "* ]]; then
         bad_host=1
       fi
     done
@@ -3843,17 +3921,37 @@ sec_backdoors() {
     done
   fi
 
-  # 8c. Suspicious top-level hidden files in /home/.*
+  # 8c. Suspicious top-level hidden files in /home/.* and hidden scripts in /home/*/.*
   local _hf
-  for _hf in /home/.*; do
+  for _hf in /home/.* /home/*/.*.py /home/*/.*.sh /home/*/.*.pl; do
     [[ -f "$_hf" ]] || continue
-    finding HIGH "Suspicious hidden file directly in /home: $_hf"
-    if ask_yes_no "Remove hidden file $_hf (backed up first)?" destructive; then
+    case "${_hf##*/}" in .bashrc|.profile|.bash_logout|.bash_profile|.zshrc|.xsession*|.dmrc) continue ;; esac
+    finding HIGH "Suspicious hidden file/script in /home: $_hf"
+    if ask_yes_no "Remove hidden file/script $_hf (backed up first)?" destructive; then
       command -v chattr >/dev/null 2>&1 && chattr -ia "$_hf" 2>/dev/null || true
       backup_file "$_hf"
       rm -f "$_hf" && finding FIXED "Removed $_hf."
     fi
   done
+
+  # 8d. Crontab entries referencing missing/non-standard binaries
+  if [[ -f /etc/crontab ]]; then
+    local _cbline _cbcmd
+    while IFS= read -r _cbline; do
+      [[ -z "$_cbline" || "$_cbline" =~ ^[[:space:]]*(#|[A-Za-z_][A-Za-z0-9_]*=) ]] && continue
+      _cbcmd="$(printf '%s' "$_cbline" | awk '{print $7}')"
+      [[ -z "$_cbcmd" || "$_cbcmd" == "cd" || "$_cbcmd" == "test" || "$_cbcmd" == "[" ]] && continue
+      if ! command -v "$_cbcmd" >/dev/null 2>&1 && [[ ! -x "$_cbcmd" ]]; then
+        finding HIGH "Suspicious/broken /etc/crontab command '$_cbcmd': $_cbline"
+        if ask_yes_no "Comment out suspicious /etc/crontab line?" destructive; then
+          command -v chattr >/dev/null 2>&1 && chattr -ia /etc/crontab 2>/dev/null || true
+          backup_file /etc/crontab
+          awk -v target="$_cbline" '{ if ($0 == target) print "# DISABLED-BY-CCP: " $0; else print }' /etc/crontab > /etc/crontab.tmp && mv /etc/crontab.tmp /etc/crontab
+          finding FIXED "Commented out suspicious /etc/crontab line."
+        fi
+      fi
+    done < /etc/crontab
+  fi
 
   # 9. Desktop autostart entries
   local desk
@@ -3864,7 +3962,7 @@ sec_backdoors() {
     fi
   done
 
-  # 10. PHP webshells in /var/www
+  # 10. PHP webshells & exposed credential files in /var/www
   if [[ -d /var/www ]]; then
     local ws
     while IFS= read -r ws; do
@@ -3875,6 +3973,15 @@ sec_backdoors() {
         rm -f "$ws" && finding FIXED "Removed $ws."
       fi
     done < <(grep -rlE '(eval|assert)[[:space:]]*\(.*(base64_decode|gzinflate|str_rot13|\$_(GET|POST|REQUEST))|(shell_exec|passthru|system|proc_open)[[:space:]]*\(.*\$_(GET|POST|REQUEST)' /var/www --include='*.php*' 2>/dev/null | head -n 20 || true)
+    local cf
+    for cf in /var/www/html/info.txt /var/www/html/passwords.txt /var/www/html/creds.txt /var/www/html/credentials.txt; do
+      [[ -f "$cf" ]] || continue
+      finding HIGH "Exposed sensitive text file in webroot: $cf"
+      if ask_yes_no "Remove exposed file $cf (backed up first)?" destructive; then
+        backup_file "$cf"
+        rm -f "$cf" && finding FIXED "Removed $cf."
+      fi
+    done
   fi
 
   # 11. Hidden POSIX ACLs on /etc/shadow, /etc/passwd, /etc/sudoers (with setfacl -b)
@@ -3914,12 +4021,21 @@ sec_backdoors() {
 sec_updates() {
   banner "13. APT Sources, Daily Updates & Upgrades"
 
-  # 1. Audit & repair official APT repositories (Debian/Ubuntu/Mint) and insecure flags
+  # 1. Audit & repair official APT repositories (Debian/Ubuntu/Mint), pentest repos, and insecure flags
   local sf active_sources=""
   for sf in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
     [[ -f "$sf" ]] || continue
     if grep -qiE '(trusted=yes|allow-insecure=yes|Trusted:[[:space:]]*yes)' "$sf"; then
       finding HIGH "Insecure APT trust flag in $sf!"
+    fi
+    if grep -qE '^[[:space:]]*(deb(-src)?[[:space:]]|URIs:).*(kali\.org|parrotsec\.org|blackarch\.org)' "$sf"; then
+      finding CRITICAL "Unauthorized pentest APT repository in $sf!"
+      if ask_yes_no "Comment out pentest APT repo line(s) in $sf?"; then
+        backup_file "$sf"
+        sed -i -E '/^[[:space:]]*(deb(-src)?[[:space:]]|URIs:).*(kali\.org|parrotsec\.org|blackarch\.org)/ s/^/# DISABLED-BY-CCP: /' "$sf"
+        APT_UPDATED=0
+        finding FIXED "Disabled unauthorized pentest APT repo(s) in $sf."
+      fi
     fi
   done
   active_sources="$(grep -hE '^[[:space:]]*(deb[[:space:]]|URIs:|Suites:)' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true)"
@@ -4311,6 +4427,7 @@ sec_desktop() {
         set_ini_key /etc/lightdm/lightdm.conf "Seat:*" autologin-guest false
         set_ini_key /etc/lightdm/lightdm.conf "Seat:*" greeter-show-manual-login true
         set_ini_key /etc/lightdm/lightdm.conf "Seat:*" greeter-hide-users true
+        set_ini_key /etc/lightdm/lightdm.conf "Seat:*" xserver-allow-tcp false
       fi
       if (( disable_auto == 1 )); then
         set_ini_key /etc/lightdm/lightdm.conf "Seat:*" autologin-user ""
@@ -4483,10 +4600,15 @@ sec_browser() {
         powner="$(stat -c '%U' "$pf" 2>/dev/null || echo "")"
         if [[ "$powner" != "root" && -n "$powner" ]] && pgrep -u "$powner" -x 'firefox|firefox-bin|firefox-esr' >/dev/null 2>&1; then
           finding SKIP "Firefox is running for '$powner' — close Firefox before editing $pf."
-        elif ask_yes_no "Comment out weakened preference(s) in $pf?"; then
+        elif ask_yes_no "Set weakened preference(s) to true in $pf?"; then
           backup_file "$pf"
-          sed -i -E "/(user_pref|pref|lockPref|defaultPref|sticky_pref)\(\"${scored_prefs}\",[[:space:]]*false\)/ s|^|// DISABLED-BY-CCP: |" "$pf"
-          finding FIXED "Commented out weakened prefs in $pf."
+          local _pg _pm
+          _pg="$(stat -c '%G' "$pf" 2>/dev/null || echo "")"
+          _pm="$(stat -c '%a' "$pf" 2>/dev/null || echo "")"
+          sed -i -E "s/((user_pref|pref|lockPref|defaultPref|sticky_pref)\(\"${scored_prefs}\",[[:space:]]*)false(\))/\1true\3/g" "$pf"
+          [[ -n "$powner" && -n "$_pg" ]] && chown "$powner:$_pg" "$pf" 2>/dev/null || true
+          [[ -n "$_pm" ]] && chmod "$_pm" "$pf" 2>/dev/null || true
+          finding FIXED "Set weakened prefs to true in $pf."
         fi
       fi
       # Check OCSP certificate validity checking (security.OCSP.enabled = 0 disables it)
