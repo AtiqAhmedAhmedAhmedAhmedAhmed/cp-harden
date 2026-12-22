@@ -1,10 +1,12 @@
 # CyberPatriot Practice Images — `ccp-script.sh` Benchmark & Upgrade Log
 
+[![CI](https://github.com/AtiqAhmedAhmedAhmedAhmedAhmed/property-of-the-ccp/actions/workflows/ci.yml/badge.svg)](https://github.com/AtiqAhmedAhmedAhmedAhmedAhmed/property-of-the-ccp/actions/workflows/ci.yml)
+
 Automated hardening script benchmark and upgrade history across Ethan Ho (`eth007`) CyberPatriot practice images.
 
 | Image | OS | Baseline | Forensics | `ccp-script.sh` Only | Final Manual Score | Script Version |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **MSF24 Debian 11** *(Mock Semifinals 2024)* | Debian 11 (bullseye) | `0 / 100` | `3 / 3` (`15 pts`) | `25 / 46` (`54 pts`, `0` penalties) | **`38 / 46` (`79 / 100 pts` net w/ 1 Dovecot restart penalty; `84` raw)** | v2.9.0 → **v2.11.0** |
+| **MSF24 Debian 11** *(Mock Semifinals 2024)* | Debian 11 (bullseye) | `0 / 100` | `3 / 3` (`15 pts`) | `25 / 46` (`54 pts`, `0` penalties) | **`38 / 46` (`79 / 100 pts` net w/ 1 Dovecot restart penalty; `84` raw)** | v2.9.0 → **v2.12.0** |
 | **MSF24 Ubuntu 22** *(Mock Semifinals 2024)* | Ubuntu 22.04.3 LTS | `0 / 100` | `4 / 4` (`20 pts`) | `20 / 44` (`44 pts` gained / `39` net w/ Kibana ENOSPC) | **`35 / 44` (`80 / 100 pts`, `0` penalties)** | v2.7.0 → **v2.9.0** |
 | **System Hardening 7** (`roo-server`) | Ubuntu 22.04 LTS | `0 / 100` | `5 / 5` (`50 pts`) | `13 / 17` (`82 pts` pre-reboot / `70 pts` post-reboot) | **`17 / 17` (`100 / 100 pts`)** | v2.5.0 → **v2.7.0** *(rebased on repo v2.6.0 `47d6785`)* |
 | **System Hardening 6** (`Narnia Server`) | Ubuntu 20.04.3 LTS | `0 / 100` | `5 / 5` (`35 pts`) | `10 / 24` (`53 pts`) | **`23 / 24` (`97 / 100 pts`)** | v2.4.0 → **v2.5.0** |
@@ -130,6 +132,16 @@ Selectively integrated high-ROI safety and testing ideas inspired by [Ripper1004
 ### Verification of `ccp-script.sh` v2.11.0 on MSF24 Debian 11
 - `bash tests/test_ccp_script.sh ccp-script.sh` → **`PASS=25 | FAIL=0`**
 - `sudo -S bash /tmp/ccp-script-v211.sh --audit --no-color --config /tmp/msf24_deb11.conf --only ssh,apps,sudoers,permissions,files,desktop,browser` → **`AUDIT_RC=0`**, **`CRITICAL: 0 | HIGH: 0 | WARN: 9 | FIXED: 0 | INFO: 5`** (Roundcube comment false positive confirmed gone).
+
+## `ccp-script.sh` v2.12.0 Upgrades (DEB822, Active DB/DNS/Docker, Zero-Warning ShellCheck & CI)
+
+1. **Ubuntu 24.04 & Debian 12 DEB822 APT support (`sec_updates()`):** Matches both traditional `.list` entries (fixing the optional trailing `/` on `deb.debian.org/debian/`) and DEB822 `.sources` `Suites:` stanzas, with word-boundary checks for `codename`, `codename-updates`, and `codename-security`.
+2. **Active Bind9, PostgreSQL & Docker hardening (`sec_apps()`):**
+   - **Bind9:** Offers to change `allow-transfer { any; };` → `none` via temp staging validated with `named-checkconf` before overwriting live configs.
+   - **PostgreSQL:** Replaces active `trust` with `scram-sha-256` in `/etc/postgresql/*/*/pg_hba.conf` and offers to bind `listen_addresses = '*'` to `'localhost'`, restarting PostgreSQL only when active.
+   - **Docker:** Offers to remove non-admin users from the root-equivalent `docker` group (`gpasswd -d`) and audits `/etc/docker/daemon.json` for `no-new-privileges: true` and `icc: false`.
+3. **Full `ShellCheck 0.12.0 -S warning` sweep (`0` warnings across all 5 scripts):** Eliminated all **18 `SC2337`** `pipefail` + `SIGPIPE` race conditions (converting `cmd | grep -q` to `<<<` / `< <(cmd)` including `pkg_installed()` and `sec_updates()`), removed unused dead variables (`README_HOSTS`, `changed`), and annotated intentional OS/color globals.
+4. **Container integration test suite (`tests/`):** Added `test.conf`, `plant-vulns.sh`, `verify.sh`, and `in-container.sh` (end-to-end planting, `--apply --yes`, remediation verification, and `--undo` backup-restore check) alongside `.github/workflows/ci.yml` (`lint-and-unit` + matrix `ubuntu:22.04`, `ubuntu:24.04`, `debian:12`).
 
 ---
 
