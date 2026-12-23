@@ -291,5 +291,62 @@ else
   fail "remove_packages allows safe package purge (hydra) ($(cat "$rp_log"))"
 fi
 
+# 13. v2.14.0 regression tests
+c_re="$(
+  # shellcheck disable=SC2034
+  CRITICAL_SERVICES="postgresql nfs"
+  critical_pkg_re
+)"
+for _cp in postgresql postgresql-15 nfs-kernel-server; do
+  if [[ "$_cp" =~ $c_re ]]; then
+    pass "critical_pkg_re matches $_cp"
+  else
+    fail "critical_pkg_re matches $_cp (re=$c_re)"
+  fi
+done
+for _cp in hydra rpcbind; do
+  if [[ "$_cp" =~ $c_re ]]; then
+    fail "critical_pkg_re excludes $_cp (re=$c_re)"
+  else
+    pass "critical_pkg_re excludes $_cp"
+  fi
+done
+
+f_sshd_eq="$TMPDIR_TEST/sshd_eq.conf"
+cat > "$f_sshd_eq" <<'EOF'
+PermitRootLogin=yes
+Match User deploy
+  PermitRootLogin=no
+EOF
+sshd_eq_val="$(awk -F'[ \t=]+' -v k="permitrootlogin" '{sub(/^[ \t]+/, "")} tolower($1) == "match" {exit} tolower($1) == k {print tolower($2); exit}' "$f_sshd_eq")"
+assert_eq "sshd_value awk parses Key=value before Match" "yes" "$sshd_eq_val"
+
+# Case D: combined batch OR-dependency cascade (pkgA alone OK, pkgB alone OK, pkgA+pkgB removes nfs-kernel-server)
+: > "$rp_log"
+(
+  # shellcheck disable=SC2034
+  CRITICAL_SERVICES="nfs"
+  pkg_installed() { return 0; }
+  invalidate_owned_db() { :; }
+  finding() { printf '%s:%s\n' "$1" "$2" >> "$rp_log"; }
+  apt-get() {
+    if [[ "$1" == "-s" && "$2" == "purge" ]]; then
+      if (( $# == 3 )); then
+        printf 'Purg %s [1.0]\n' "$3"
+      else
+        printf 'Purg pkgA [1.0]\nPurg pkgB [1.0]\nPurg nfs-kernel-server [1:2.6.1]\n'
+      fi
+    elif [[ "$1" == "purge" ]]; then
+      printf 'PURGED:%s\n' "$*" >> "$rp_log"
+    fi
+  }
+  remove_packages pkgA pkgB
+)
+if ! grep -q '^PURGED:' "$rp_log" && grep -q '^WARN:.*Combined purge.*nfs-kernel-server' "$rp_log"; then
+  pass "remove_packages blocks combined OR-dep purge cascading into nfs-kernel-server"
+else
+  fail "remove_packages blocks combined OR-dep purge cascading into nfs-kernel-server ($(cat "$rp_log"))"
+fi
+
 echo "=== Summary: PASS=$PASS | FAIL=$FAIL ==="
 [[ $FAIL -eq 0 ]]

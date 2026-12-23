@@ -6,7 +6,7 @@ Automated hardening script benchmark and upgrade history across Ethan Ho (`eth00
 
 | Image | OS | Baseline | Forensics | `ccp-script.sh` Only | Final Manual Score | Script Version |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **MSF24 Debian 11** *(Mock Semifinals 2024)* | Debian 11 (bullseye) | `0 / 100` | `3 / 3` (`15 pts`) | `25 / 46` (`54 pts`, `0` penalties) | **`38 / 46` (`79 / 100 pts` net w/ 1 Dovecot restart penalty; `84` raw)** | v2.9.0 → **v2.13.1** |
+| **MSF24 Debian 11** *(Mock Semifinals 2024)* | Debian 11 (bullseye) | `0 / 100` | `3 / 3` (`15 pts`) | `25 / 46` (`54 pts`, `0` penalties) | **`38 / 46` (`79 / 100 pts` net w/ 1 Dovecot restart penalty; `84` raw)** | v2.9.0 → **v2.14.0** |
 | **MSF24 Ubuntu 22** *(Mock Semifinals 2024)* | Ubuntu 22.04.3 LTS | `0 / 100` | `4 / 4` (`20 pts`) | `20 / 44` (`44 pts` gained / `39` net w/ Kibana ENOSPC) | **`35 / 44` (`80 / 100 pts`, `0` penalties)** | v2.7.0 → **v2.9.0** |
 | **System Hardening 7** (`roo-server`) | Ubuntu 22.04 LTS | `0 / 100` | `5 / 5` (`50 pts`) | `13 / 17` (`82 pts` pre-reboot / `70 pts` post-reboot) | **`17 / 17` (`100 / 100 pts`)** | v2.5.0 → **v2.7.0** *(rebased on repo v2.6.0 `47d6785`)* |
 | **System Hardening 6** (`Narnia Server`) | Ubuntu 20.04.3 LTS | `0 / 100` | `5 / 5` (`35 pts`) | `10 / 24` (`53 pts`) | **`23 / 24` (`97 / 100 pts`)** | v2.4.0 → **v2.5.0** |
@@ -170,6 +170,24 @@ Integrated high-impact bug fixes from the MIT-licensed fork [jyu6058-eng/cyberpa
 
 - **`remove_packages()` reverse-dependency protection:** Simulated purges (`apt-get -s purge`) now check every package slated for removal against both `$SCORING_REGEX` and `is_critical_service()` (not just `$PROTECTED_PKG_RE`/`$META_PKG_RE`). This prevents removing a non-critical package from cascading into a README-required service (e.g., purging `rpcbind` when `CRITICAL_SERVICES="nfs"` removes `nfs-kernel-server`). Also performs a combined batch simulation when purging multiple packages together to catch `A | B` OR-dependency cascades.
 - **Unit regression tests (`tests/test_ccp_script.sh`):** Added 3 isolated mock tests verifying `remove_packages()` blocks `rpcbind` → `nfs-kernel-server`, blocks `evilpkg` → `aeacus`, and still purges safe standalone packages like `hydra`.
+
+## `ccp-script.sh` v2.14.0 Upgrades (Live-Service Hardening, Anti-Lockout & Full Rollback)
+
+Merged 5 rounds of live-service and cross-distro bug fixes (`efdce93` → `6c12956` → `4918937` → `6a3ae5a` → `c21f12f`) from the MIT-licensed fork [jyu6058-eng/cyberpatriot-script-tests](https://github.com/jyu6058-eng/cyberpatriot-script-tests), combined with our `v2.13.1` safeguards and zero-warning lint fixes:
+
+1. **Anti-lockout & live-service safety:**
+   - **Admin/SSH/sudo safety:** `admin_has_password()` prevents locking `root` when `sudo` requires root's password (`rootpw`/`targetpw`) or stripping `NOPASSWD`/`!authenticate` while an admin has no password; `in_ssh()` detects SSH sessions through `sudo`/`su` via parent PIDs and sockets; low-UID admins keep their shell.
+   - **Listening-port UFW checks (`service_ports`, `sshd_ports`, `check_ufw_ports`):** Checks the ports critical services and `sshd` actually listen on (including non-standard ports and passive FTP) so UFW does not lock out scored services or active SSH.
+   - **Live restart & DB validation (`started_ok`, `try`, `stop_units`, `stop_user_unit`):** Verifies Apache/Nginx/services stay healthy after edits, switches PostgreSQL `trust` to `peer` (local) / `scram-sha-256` or `md5` (network) with live admin login check & rollback, and stops timer-triggered and `--user` malicious systemd units.
+   - **Critical-service & scoring purge protection:** Combines `c21f12f`'s version-aware `critical_pkg_re()` and automatic `/etc` conffile backup before purge with our `v2.13.1` `$SCORING_REGEX` guard and combined batch OR-dependency simulation.
+2. **Expanded `--undo` & distro support:**
+   - Tracks and restores service enabled/active states & masks (`UNIT`), symlinks (`LINK`), file modes/owners (`MODE`), special filenames (`FILE64`), UFW rules, Apache modules, and Samba users; aborts early if a backup fails.
+   - Adds Mint 21 stock sudoers handling, Debian mirror/metapackage support, `rsyslog` AppArmor profile support, and Mint update automation checks.
+3. **New checks & parsing fixes:**
+   - Adds checks for MySQL `skip-grant-tables`, ineffective lockout values, unpackaged listening programs, NFS exports, Samba/Nginx/Redis settings, additional startup files, PHP webshells, empty `/etc/passwd` passwords, PAM backdoors on non-`auth` lines, `sshd` `Key=value` syntax, and multi-line README tables.
+4. **Zero-warning `v2.14.0` review fixes & tests:**
+   - Fixed all 3 `ShellCheck` `SC2337` `pipefail` races (`in_ssh`, `ufw status`, `periodic_state`), kept the early-return loop in `sshd_value()` (with `Key=value` parsing), and gated the standalone Dovecot `disable_plaintext_auth` check behind `is_critical_service dovecot`.
+   - Added unit regression tests for `critical_pkg_re`, `sshd_value` `Key=value` parsing, and combined-batch OR-dependency purge blocking in `remove_packages()`.
 
 ---
 
