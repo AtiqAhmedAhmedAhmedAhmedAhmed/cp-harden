@@ -28,7 +28,7 @@ fi
 
 set -uo pipefail
 
-SCRIPT_VERSION="2.13.0"
+SCRIPT_VERSION="2.13.1"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/root/cp-super"
 BACKUP_DIR="$WORK_DIR/backups/$RUN_ID"
@@ -661,7 +661,7 @@ delete_user_keep_home() {
 }
 
 remove_packages() {
-  local safe=() gone=() left=() p sim blocked meta
+  local safe=() gone=() left=() p sim blocked crit dep meta
   for p in "$@"; do
     pkg_installed "$p" || continue
     sim="$(apt-get -s purge "$p" 2>/dev/null || true)"
@@ -672,6 +672,16 @@ remove_packages() {
       finding SKIP "Blocking auto-purge of '$p' (would remove protected package(s): $blocked)."
       continue
     fi
+    crit=""
+    for dep in $sim; do
+      if [[ "$dep" =~ $SCORING_REGEX ]] || is_critical_service "$dep"; then
+        crit+="${crit:+ }$dep"
+      fi
+    done
+    if [[ -n "$crit" ]]; then
+      finding SKIP "Blocking auto-purge of '$p' (would remove critical/scoring package(s): $crit)."
+      continue
+    fi
     meta="$(printf '%s\n' "$sim" | grep -E "$META_PKG_RE" | tr '\n' ' ' || true)"
     if [[ -n "$meta" ]] && ! ask_yes_no "Purging '$p' also removes metapackage(s) $meta(an empty list of packages; the desktop keeps working). Continue?" destructive; then
       finding SKIP "Kept '$p' (its removal also removes metapackage(s): $meta)."
@@ -679,6 +689,21 @@ remove_packages() {
     fi
     safe+=("$p")
   done
+  if (( ${#safe[@]} > 1 )); then
+    sim="$(apt-get -s purge "${safe[@]}" 2>/dev/null || true)"
+    sim="$(printf '%s\n' "$sim" | awk '$1 == "Remv" || $1 == "Purg" {sub(/:.*/, "", $2); print $2}' | sort -u)"
+    blocked="$(printf '%s\n' "$sim" | grep -E "$PROTECTED_PKG_RE" | head -n 5 | tr '\n' ' ' || true)"
+    crit=""
+    for dep in $sim; do
+      if [[ "$dep" =~ $SCORING_REGEX ]] || is_critical_service "$dep"; then
+        crit+="${crit:+ }$dep"
+      fi
+    done
+    if [[ -n "$blocked" || -n "$crit" ]]; then
+      finding WARN "Combined purge of (${safe[*]}) would remove protected/critical package(s): ${blocked}${crit} — skipping batch."
+      return 0
+    fi
+  fi
   if (( ${#safe[@]} > 0 )); then
     apt-get purge -y -q -o DPkg::Lock::Timeout=180 "${safe[@]}" >/dev/null 2>&1 || true
     invalidate_owned_db

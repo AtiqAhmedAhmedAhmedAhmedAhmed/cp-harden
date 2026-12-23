@@ -222,5 +222,74 @@ else
   fail "record_created_file backs up existing file as FILE (got: $(cat "$MANIFEST"))"
 fi
 
+# 12. remove_packages critical/scoring dependency cascade guard
+rp_log="$TMPDIR_TEST/rp.log"
+# Case A: purging rpcbind cascades into critical service nfs-kernel-server
+: > "$rp_log"
+(
+  CRITICAL_SERVICES="nfs"
+  pkg_installed() { return 0; }
+  invalidate_owned_db() { :; }
+  finding() { printf '%s:%s\n' "$1" "$2" >> "$rp_log"; }
+  apt-get() {
+    if [[ "$1" == "-s" && "$2" == "purge" && "$3" == "rpcbind" ]]; then
+      printf 'Purg nfs-kernel-server [1:2.6.1]\nPurg rpcbind [1.2.6]\n'
+    elif [[ "$1" == "purge" ]]; then
+      printf 'PURGED:%s\n' "$*" >> "$rp_log"
+    fi
+  }
+  remove_packages rpcbind
+)
+if ! grep -q '^PURGED:' "$rp_log" && grep -q '^SKIP:.*nfs-kernel-server' "$rp_log"; then
+  pass "remove_packages blocks rpcbind purge cascading into critical nfs-kernel-server"
+else
+  fail "remove_packages blocks rpcbind purge cascading into critical nfs-kernel-server ($(cat "$rp_log"))"
+fi
+
+# Case B: purging evilpkg cascades into scoring engine package aeacus
+: > "$rp_log"
+(
+  CRITICAL_SERVICES=""
+  pkg_installed() { return 0; }
+  invalidate_owned_db() { :; }
+  finding() { printf '%s:%s\n' "$1" "$2" >> "$rp_log"; }
+  apt-get() {
+    if [[ "$1" == "-s" && "$2" == "purge" && "$3" == "evilpkg" ]]; then
+      printf 'Purg aeacus [1.0]\nPurg evilpkg [1.0]\n'
+    elif [[ "$1" == "purge" ]]; then
+      printf 'PURGED:%s\n' "$*" >> "$rp_log"
+    fi
+  }
+  remove_packages evilpkg
+)
+if ! grep -q '^PURGED:' "$rp_log" && grep -q '^SKIP:.*aeacus' "$rp_log"; then
+  pass "remove_packages blocks evilpkg purge cascading into scoring package aeacus"
+else
+  fail "remove_packages blocks evilpkg purge cascading into scoring package aeacus ($(cat "$rp_log"))"
+fi
+
+# Case C: safe package (no protected/critical/scoring deps) is still purged
+: > "$rp_log"
+(
+  # shellcheck disable=SC2034
+  CRITICAL_SERVICES="nfs"
+  pkg_installed() { return 0; }
+  invalidate_owned_db() { :; }
+  finding() { printf '%s:%s\n' "$1" "$2" >> "$rp_log"; }
+  apt-get() {
+    if [[ "$1" == "-s" && "$2" == "purge" && "$3" == "hydra" ]]; then
+      printf 'Purg hydra [9.4]\n'
+    elif [[ "$1" == "purge" ]]; then
+      printf 'PURGED:%s\n' "$*" >> "$rp_log"
+    fi
+  }
+  remove_packages hydra
+)
+if grep -q '^PURGED:.*hydra' "$rp_log"; then
+  pass "remove_packages allows safe package purge (hydra)"
+else
+  fail "remove_packages allows safe package purge (hydra) ($(cat "$rp_log"))"
+fi
+
 echo "=== Summary: PASS=$PASS | FAIL=$FAIL ==="
 [[ $FAIL -eq 0 ]]

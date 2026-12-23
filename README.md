@@ -6,7 +6,7 @@ Automated hardening script benchmark and upgrade history across Ethan Ho (`eth00
 
 | Image | OS | Baseline | Forensics | `ccp-script.sh` Only | Final Manual Score | Script Version |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **MSF24 Debian 11** *(Mock Semifinals 2024)* | Debian 11 (bullseye) | `0 / 100` | `3 / 3` (`15 pts`) | `25 / 46` (`54 pts`, `0` penalties) | **`38 / 46` (`79 / 100 pts` net w/ 1 Dovecot restart penalty; `84` raw)** | v2.9.0 → **v2.13.0** |
+| **MSF24 Debian 11** *(Mock Semifinals 2024)* | Debian 11 (bullseye) | `0 / 100` | `3 / 3` (`15 pts`) | `25 / 46` (`54 pts`, `0` penalties) | **`38 / 46` (`79 / 100 pts` net w/ 1 Dovecot restart penalty; `84` raw)** | v2.9.0 → **v2.13.1** |
 | **MSF24 Ubuntu 22** *(Mock Semifinals 2024)* | Ubuntu 22.04.3 LTS | `0 / 100` | `4 / 4` (`20 pts`) | `20 / 44` (`44 pts` gained / `39` net w/ Kibana ENOSPC) | **`35 / 44` (`80 / 100 pts`, `0` penalties)** | v2.7.0 → **v2.9.0** |
 | **System Hardening 7** (`roo-server`) | Ubuntu 22.04 LTS | `0 / 100` | `5 / 5` (`50 pts`) | `13 / 17` (`82 pts` pre-reboot / `70 pts` post-reboot) | **`17 / 17` (`100 / 100 pts`)** | v2.5.0 → **v2.7.0** *(rebased on repo v2.6.0 `47d6785`)* |
 | **System Hardening 6** (`Narnia Server`) | Ubuntu 20.04.3 LTS | `0 / 100` | `5 / 5` (`35 pts`) | `10 / 24` (`53 pts`) | **`23 / 24` (`97 / 100 pts`)** | v2.4.0 → **v2.5.0** |
@@ -165,6 +165,11 @@ Integrated high-impact bug fixes from the MIT-licensed fork [jyu6058-eng/cyberpa
    - Fixed the reintroduced `SC2337` `pipefail` race on `ufw status | grep -q` (maintaining **0 warnings** under `ShellCheck 0.12.0 -S warning`).
    - Ensures `/run/sshd` exists before `sshd -T` in `audit_sshd()`, removes the `head -n1` pipeline in `sshd_value()`, and gates the standalone Dovecot `disable_plaintext_auth` check on `is_critical_service dovecot`.
    - Added unit and container integration tests covering `normalize_list`, `comment_hits`/`comment_exact`, `is_human_account`, `ufw_rule_expected`, `PROTECTED_PKG_RE`, `record_created_file`, privileged primary group, `#UID` sudoers, symlinked Apache vhost, DEB822 `.sources`, unowned SUID binary, `/etc/crontab` `nc` line, and media backup.
+
+## `ccp-script.sh` v2.13.1 Upgrade (Critical-Service Dependency Guard)
+
+- **`remove_packages()` reverse-dependency protection:** Simulated purges (`apt-get -s purge`) now check every package slated for removal against both `$SCORING_REGEX` and `is_critical_service()` (not just `$PROTECTED_PKG_RE`/`$META_PKG_RE`). This prevents removing a non-critical package from cascading into a README-required service (e.g., purging `rpcbind` when `CRITICAL_SERVICES="nfs"` removes `nfs-kernel-server`). Also performs a combined batch simulation when purging multiple packages together to catch `A | B` OR-dependency cascades.
+- **Unit regression tests (`tests/test_ccp_script.sh`):** Added 3 isolated mock tests verifying `remove_packages()` blocks `rpcbind` → `nfs-kernel-server`, blocks `evilpkg` → `aeacus`, and still purges safe standalone packages like `hydra`.
 
 ---
 
