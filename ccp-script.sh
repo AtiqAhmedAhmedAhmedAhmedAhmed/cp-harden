@@ -3004,8 +3004,9 @@ search_roots() {
   [[ "$(findmnt -no FSROOT / 2>/dev/null | tail -n1)" == "/" ]] || seen=" "
   while read -r fsroot target fstype dev; do
     case "$fstype" in ext[234]|xfs|btrfs|f2fs|jfs|reiserfs|zfs|ecryptfs|tmpfs) ;; *) continue ;; esac
+    [[ "$fsroot" == "/" || "$fsroot" == /@* ]] || continue
     target="$(printf '%b' "$target")"
-    case "$target" in /|/proc|/proc/*|/sys|/sys/*|/run|/run/*|/dev|/snap|/snap/*|/var/lib/docker/*|/var/lib/containerd/*|/var/lib/snapd/*) continue ;; esac
+    case "$target" in /|/proc|/proc/*|/sys|/sys/*|/run|/run/*|/dev|/snap|/snap/*|/var/lib/docker/*|/var/lib/containerd/*|/var/lib/snapd/*|/__t|/__t/*|/__w|/__w/*|/__a|/__a/*|/__e|/__e/*) continue ;; esac
     [[ -d "$target" && "$seen" != *" $dev "* ]] || continue
     [[ "$fsroot" == "/" ]] && seen+="$dev "
     printf '%s\0' "$target"
